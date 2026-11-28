@@ -1,5 +1,7 @@
 const express = require('express');
 const http = require('http');
+const crypto = require('crypto');
+const path = require('path');
 const { Server } = require('socket.io');
 const multer = require('multer');
 
@@ -7,18 +9,119 @@ const app = express();
 const server = http.createServer(app);
 app.set('trust proxy', 1);
 
+// ---------- إعدادات قابلة للتغيير من متغيرات البيئة ----------
+const ROOM_CODE_LENGTH = 6; // أكواد الغرف 6 أرقام بدل 4
+const SESSION_GRACE_MS = Number(process.env.SESSION_GRACE_MS) || 25000; // مهلة إعادة الاتصال
+const MUSIC_MAX_FILE_BYTES = 25 * 1024 * 1024;
+const MUSIC_MAX_FILES = Number(process.env.MUSIC_MAX_FILES) || 30;
+const MUSIC_MAX_TOTAL_BYTES = (Number(process.env.MUSIC_MAX_TOTAL_MB) || 150) * 1024 * 1024;
+const MUSIC_TTL_MS = (Number(process.env.MUSIC_TTL_MINUTES) || 120) * 60 * 1000;
+// لو عايز تسمح برفع الموسيقى من غير socket id (غير مفضل): ROOM_MUSIC_OPEN_UPLOAD=true
+const MUSIC_OPEN_UPLOAD = process.env.ROOM_MUSIC_OPEN_UPLOAD === 'true';
+
+const MUSIC_TYPES = {
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/ogg',
+  '.flac': 'audio/flac',
+  '.webm': 'audio/webm'
+};
+
+// ---------- Rate limiter بسيط في الذاكرة ----------
+function createLimiter(max, windowMs) {
+  const hits = new Map();
+  return {
+    // true لو لسه مسموح (من غير ما يسجل محاولة)
+    allowed(key) {
+      const now = Date.now();
+      const list = (hits.get(key) || []).filter(t => now - t < windowMs);
+      hits.set(key, list);
+      return list.length < max;
+    },
+    record(key) {
+      const now = Date.now();
+      const list = (hits.get(key) || []).filter(t => now - t < windowMs);
+      list.push(now);
+      hits.set(key, list);
+    },
+    // يسجل ويرجع هل مسموح
+    hit(key) {
+      if (!this.allowed(key)) return false;
+      this.record(key);
+      return true;
+    },
+    sweep() {
+      const now = Date.now();
+      for (const [key, list] of hits) {
+        const fresh = list.filter(t => now - t < windowMs);
+        if (fresh.length === 0) hits.delete(key);
+        else hits.set(key, fresh);
+      }
+    }
+  };
+}
+
+const joinFailLimiter = createLimiter(8, 5 * 60 * 1000); // 8 محاولات فاشلة / 5 دقايق
+const uploadLimiter = createLimiter(6, 60 * 1000); // 6 رفعات / دقيقة
+const tileLimiter = createLimiter(30, 10 * 1000);
+setInterval(() => {
+  joinFailLimiter.sweep();
+  uploadLimiter.sweep();
+  tileLimiter.sweep();
+}, 60 * 1000).unref();
+
+function clientKey(socketOrReq) {
+  if (socketOrReq.handshake) {
+    const fwd = socketOrReq.handshake.headers['x-forwarded-for'];
+    if (fwd) return String(fwd).split(',')[0].trim();
+    return socketOrReq.handshake.address || 'unknown';
+  }
+  return socketOrReq.ip || 'unknown';
+}
+
+// ---------- رفع الموسيقى ----------
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 25 * 1024 * 1024 }
+  limits: { fileSize: MUSIC_MAX_FILE_BYTES, files: 1 },
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const okMime = /^audio\//.test(file.mimetype || '');
+    if (MUSIC_TYPES[ext] || okMime) return cb(null, true);
+    cb(new Error('UNSUPPORTED_AUDIO_TYPE'));
+  }
 });
 const musicFiles = new Map();
+let musicTotalBytes = 0;
 
-// إعدادات CORS للسماح بالاتصال من Flutter Web
+function deleteMusic(id) {
+  const m = musicFiles.get(id);
+  if (m) {
+    musicTotalBytes -= m.buffer.length;
+    musicFiles.delete(id);
+  }
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, m] of musicFiles) {
+    if (now - m.createdAt > MUSIC_TTL_MS) deleteMusic(id);
+  }
+}, 10 * 60 * 1000).unref();
+
+// إعدادات CORS (تطبيق الموبايل مش بيبعت Origin أصلاً). لتقييدها: ALLOWED_ORIGINS=https://a.com,https://b.com
+const allowedOrigins = process.env.ALLOWED_ORIGINS
+  ? process.env.ALLOWED_ORIGINS.split(',').map(o => o.trim()).filter(Boolean)
+  : '*';
+
 const io = new Server(server, {
   cors: {
-    origin: "*",
-    methods: ["GET", "POST"]
-  }
+    origin: allowedOrigins,
+    methods: ['GET', 'POST']
+  },
+  maxHttpBufferSize: 1e6
 });
 
 // مسار رئيسي للتأكد أن السيرفر شغال لما تفتحه في المتصفح
@@ -26,15 +129,50 @@ app.get('/', (req, res) => {
   res.send('🚀 Mega Server is running perfectly!');
 });
 
-app.post('/api/room-music', upload.single('file'), (req, res) => {
-  if (!req.file) return res.status(400).json({ error: 'Audio file is required' });
+function requireMusicUploader(req, res, next) {
+  if (!uploadLimiter.hit(clientKey(req))) {
+    return res.status(429).json({ error: 'Too many uploads, try again later' });
+  }
+  if (!MUSIC_OPEN_UPLOAD) {
+    const sock = io.sockets.sockets.get(String(req.get('x-socket-id') || ''));
+    if (!sock || !sock.voiceRoomCode || !voiceRooms[sock.voiceRoomCode]) {
+      return res.status(403).json({ error: 'Join a voice room to upload music' });
+    }
+  }
+  const declared = Number(req.get('content-length')) || 0;
+  if (declared > MUSIC_MAX_FILE_BYTES + 1024 * 1024) {
+    return res.status(413).json({ error: 'File too large' });
+  }
+  if (musicFiles.size >= MUSIC_MAX_FILES || musicTotalBytes + declared > MUSIC_MAX_TOTAL_BYTES) {
+    return res.status(503).json({ error: 'Server music storage is full, try later' });
+  }
+  next();
+}
 
-  const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+app.post('/api/room-music', requireMusicUploader, (req, res, next) => {
+  upload.single('file')(req, res, (err) => {
+    if (err) {
+      const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+      return res.status(status).json({ error: err.message === 'UNSUPPORTED_AUDIO_TYPE' ? 'Unsupported audio type' : 'Upload failed' });
+    }
+    next();
+  });
+}, (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'Audio file is required' });
+  if (musicFiles.size >= MUSIC_MAX_FILES || musicTotalBytes + req.file.size > MUSIC_MAX_TOTAL_BYTES) {
+    return res.status(503).json({ error: 'Server music storage is full, try later' });
+  }
+
+  const id = `${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
+  const ext = path.extname(req.file.originalname || '').toLowerCase();
+  const contentType = MUSIC_TYPES[ext] || (/^audio\//.test(req.file.mimetype || '') ? req.file.mimetype : 'audio/mpeg');
   musicFiles.set(id, {
     buffer: req.file.buffer,
-    contentType: req.file.mimetype || 'audio/mpeg',
-    name: req.file.originalname
+    contentType,
+    name: req.file.originalname,
+    createdAt: Date.now()
   });
+  musicTotalBytes += req.file.buffer.length;
 
   const baseUrl = process.env.PUBLIC_SERVER_URL || `${req.protocol}://${req.get('host')}`;
   res.json({
@@ -47,8 +185,31 @@ app.post('/api/room-music', upload.single('file'), (req, res) => {
 app.get('/room-music/:id', (req, res) => {
   const music = musicFiles.get(req.params.id);
   if (!music) return res.status(404).send('Music file not found');
+  const total = music.buffer.length;
   res.set('Content-Type', music.contentType);
   res.set('Accept-Ranges', 'bytes');
+  res.set('X-Content-Type-Options', 'nosniff');
+
+  const range = /^bytes=(\d*)-(\d*)$/.exec(req.get('range') || '');
+  if (range && (range[1] !== '' || range[2] !== '')) {
+    let start;
+    let end;
+    if (range[1] === '') {
+      start = Math.max(total - Number(range[2]), 0);
+      end = total - 1;
+    } else {
+      start = Number(range[1]);
+      end = range[2] === '' ? total - 1 : Math.min(Number(range[2]), total - 1);
+    }
+    if (start > end || start >= total) {
+      res.set('Content-Range', `bytes */${total}`);
+      return res.status(416).end();
+    }
+    res.status(206);
+    res.set('Content-Range', `bytes ${start}-${end}/${total}`);
+    res.set('Content-Length', String(end - start + 1));
+    return res.end(music.buffer.subarray(start, end + 1));
+  }
   res.send(music.buffer);
 });
 
@@ -107,7 +268,39 @@ const sampleQuestions = [
 ];
 
 function generateRoomCode() {
-  return Math.floor(1000 + Math.random() * 9000).toString();
+  const min = 10 ** (ROOM_CODE_LENGTH - 1);
+  const max = 10 ** ROOM_CODE_LENGTH;
+  return crypto.randomInt(min, max).toString();
+}
+
+// يخفي الحقول الداخلية (timers وغيرها) قبل الإرسال للعملاء
+function publicRoom(room) {
+  const { timer, nextTimer, tileMatch, ...rest } = room;
+  return rest;
+}
+
+// ---------- كلمات مرور الغرف الصوتية (hash بدل نص عادي) ----------
+function hashRoomPassword(password, salt) {
+  return crypto.scryptSync(String(password), salt, 32);
+}
+function makePasswordRecord(password) {
+  const value = String(password || '');
+  if (!value) return null;
+  const salt = crypto.randomBytes(16).toString('hex');
+  return { salt, hash: hashRoomPassword(value, salt) };
+}
+function passwordMatches(record, password) {
+  if (!record) return String(password || '') === '';
+  const candidate = hashRoomPassword(String(password || ''), record.salt);
+  return crypto.timingSafeEqual(candidate, record.hash);
+}
+
+// ---------- جلسات إعادة الاتصال ----------
+const sessions = new Map(); // token -> { socketId, playerId, graceTimer, voiceRoomCode }
+
+function cleanName(value, fallback, max = 30) {
+  const name = String(value == null ? '' : value).trim().slice(0, max);
+  return name || fallback;
 }
 
 // دالة إظهار النتيجة والانتقال للسؤال التالي
@@ -125,7 +318,7 @@ function revealAnswerAndNext(roomCode) {
   });
 
   // 2. الانتظار 3 ثوانٍ ثم الانتقال للسؤال التالي
-  setTimeout(() => {
+  room.nextTimer = setTimeout(() => {
     if (rooms[roomCode]) {
       rooms[roomCode].currentQuestionIndex++;
       startQuestionTimer(roomCode);
@@ -164,6 +357,21 @@ function startQuestionTimer(roomCode) {
   }, 30000);
 }
 
+// لو لاعب خرج في نص السؤال والباقي جاوبوا، كمّل بدل ما تستنى 30 ثانية
+function maybeAdvanceQuestion(roomCode) {
+  const room = rooms[roomCode];
+  if (!room || room.status !== 'playing' || room.players.length === 0) return;
+  room.answersCount = room.players.filter(p => p.hasAnswered).length;
+  if (room.answersCount >= room.players.length && room.questions[room.currentQuestionIndex]) {
+    revealAnswerAndNext(roomCode);
+  }
+}
+
+function clearRoomTimers(room) {
+  if (room.timer) clearTimeout(room.timer);
+  if (room.nextTimer) clearTimeout(room.nextTimer);
+}
+
 function endGame(roomCode) {
   const room = rooms[roomCode];
   if (!room) return;
@@ -188,16 +396,19 @@ io.on('connection', (socket) => {
   // --- 0. إنشاء وإرسال Player ID فريد للعميل عند الاتصال ---
   const playerId = generatePlayerId();
   socket.playerId = playerId;
-  socket.emit('your_player_id', { playerId: socket.playerId });
+  const sessionToken = crypto.randomBytes(16).toString('hex');
+  socket.sessionToken = sessionToken;
+  sessions.set(sessionToken, { socketId: socket.id, playerId, graceTimer: null, disconnected: false, voiceRoomCode: null });
+  socket.emit('your_player_id', { playerId: socket.playerId, sessionToken });
 
   socket.on('createVoiceRoom', (data = {}) => {
     const roomCode = generateUniqueRoomCode();
     const room = {
       roomCode,
-      roomName: String(data.roomName || 'Voice Room').trim().slice(0, 40),
+      roomName: cleanName(data.roomName, 'Voice Room', 40),
       roomType: String(data.roomType || 'عادي'),
       gameType: String(data.gameType || 'Quiz Game'),
-      password: String(data.password || ''),
+      password: makePasswordRecord(data.password),
       maxMembers: Math.min(Math.max(Number(data.maxMembers) || 2, 2), 10),
       isPublic: data.isPublic !== false,
       music: null,
@@ -205,7 +416,7 @@ io.on('connection', (socket) => {
       members: [{
         id: socket.id,
         playerId: socket.playerId,
-        name: String(data.playerName || 'Guest').trim().slice(0, 30),
+        name: cleanName(data.playerName, 'Guest'),
         isHost: true,
         isMuted: false,
         isSpeaking: false
@@ -222,9 +433,19 @@ io.on('connection', (socket) => {
 
   socket.on('joinVoiceRoom', (data = {}) => {
     const roomCode = String(data.roomCode || '').trim();
+    if (!joinFailLimiter.allowed(clientKey(socket))) {
+      return socket.emit('voiceRoomError', 'محاولات كتير، استنى شوية وجرب تاني');
+    }
     const room = voiceRooms[roomCode];
-    if (!room) return socket.emit('voiceRoomError', 'الغرفة الصوتية غير موجودة');
-    if (room.password !== String(data.password || '')) {
+    if (!room) {
+      joinFailLimiter.record(clientKey(socket));
+      return socket.emit('voiceRoomError', 'الغرفة الصوتية غير موجودة');
+    }
+    if (room.members.some(item => item.id === socket.id)) {
+      return socket.emit('voiceRoomJoined', voiceRoomSnapshot(room));
+    }
+    if (!passwordMatches(room.password, data.password)) {
+      joinFailLimiter.record(clientKey(socket));
       return socket.emit('voiceRoomError', 'كلمة مرور الغرفة غير صحيحة');
     }
     if (room.members.length >= room.maxMembers) {
@@ -234,7 +455,7 @@ io.on('connection', (socket) => {
     const member = {
       id: socket.id,
       playerId: socket.playerId,
-      name: String(data.playerName || 'Guest').trim().slice(0, 30),
+      name: cleanName(data.playerName, 'Guest'),
       isHost: false,
       isMuted: false,
       isSpeaking: false
@@ -392,14 +613,14 @@ io.on('connection', (socket) => {
   });
 
   // 1. إنشاء غرفة
-  socket.on('createRoom', (data) => {
-    const roomCode = generateRoomCode();
-    const playerName = data.playerName || 'Player 1';
+  socket.on('createRoom', (data = {}) => {
+    const roomCode = generateUniqueRoomCode();
+    const playerName = cleanName(data.playerName, 'Player 1');
 
     rooms[roomCode] = {
       host: socket.id,
-      gameType: data.gameType || 'Default Game',
-      maxPlayers: data.maxPlayers || 4,
+      gameType: String(data.gameType || 'Default Game').slice(0, 40),
+      maxPlayers: Math.min(Math.max(Number(data.maxPlayers) || 4, 2), 10),
       allowChat: data.allowChat ?? true,
       allowMic: data.allowMic ?? false,
       isPublic: data.isPublic ?? true,
@@ -424,7 +645,7 @@ io.on('connection', (socket) => {
 
     socket.emit('roomCreated', {
       roomCode: roomCode,
-      roomConfig: rooms[roomCode],
+      roomConfig: publicRoom(rooms[roomCode]),
       players: rooms[roomCode].players
     });
 
@@ -432,12 +653,25 @@ io.on('connection', (socket) => {
   });
 
   // 2. الانضمام لغرفة
-  socket.on('joinRoom', (data) => {
-    const { roomCode, playerName } = data;
+  socket.on('joinRoom', (data = {}) => {
+    const roomCode = String(data.roomCode || '').trim();
+    const playerName = data.playerName;
+    if (!joinFailLimiter.allowed(clientKey(socket))) {
+      return socket.emit('error', 'محاولات كتير، استنى شوية وجرب تاني');
+    }
     const room = rooms[roomCode];
 
     if (!room) {
+      joinFailLimiter.record(clientKey(socket));
       return socket.emit('error', 'الغرفة غير موجودة!');
+    }
+
+    if (room.players.some(p => p.id === socket.id)) {
+      return socket.emit('roomJoined', {
+        roomCode,
+        roomConfig: publicRoom(room),
+        players: room.players
+      });
     }
 
     if (room.players.length >= room.maxPlayers) {
@@ -447,7 +681,7 @@ io.on('connection', (socket) => {
     const newPlayer = {
       id: socket.id,
       playerId: socket.playerId,
-      name: playerName || 'Guest',
+      name: cleanName(playerName, 'Guest'),
       isHost: false,
       isReady: false,
       score: 0,
@@ -460,14 +694,14 @@ io.on('connection', (socket) => {
     io.to(roomCode).emit('updatePlayers', room.players);
     socket.emit('roomJoined', {
       roomCode,
-      roomConfig: room,
+      roomConfig: publicRoom(room),
       players: room.players
     });
   });
 
   // 3. تغيير حالة Ready
-  socket.on('toggleReady', (data) => {
-    const { roomCode } = data;
+  socket.on('toggleReady', (data = {}) => {
+    const roomCode = String(data.roomCode || '').trim();
     const room = rooms[roomCode];
     if (room) {
       const player = room.players.find(p => p.id === socket.id);
@@ -479,15 +713,15 @@ io.on('connection', (socket) => {
   });
 
   // 4. خروج اللاعب
-  socket.on('leaveRoom', (data) => {
-    const { roomCode } = data;
+  socket.on('leaveRoom', (data = {}) => {
+    const roomCode = String(data.roomCode || '').trim();
     const room = rooms[roomCode];
     if (room) {
       socket.leave(roomCode);
       room.players = room.players.filter(p => p.id !== socket.id);
 
       if (room.players.length === 0) {
-        if (room.timer) clearTimeout(room.timer);
+        clearRoomTimers(room);
         delete rooms[roomCode];
       } else {
         if (room.host === socket.id) {
@@ -496,13 +730,14 @@ io.on('connection', (socket) => {
           room.players[0].isReady = true;
         }
         io.to(roomCode).emit('updatePlayers', room.players);
+        maybeAdvanceQuestion(roomCode);
       }
     }
   });
 
   // 5. بدء اللعبة
-  socket.on('startGame', (data) => {
-    const { roomCode } = data;
+  socket.on('startGame', (data = {}) => {
+    const roomCode = String(data.roomCode || '').trim();
     const room = rooms[roomCode];
 
     if (!room) return;
@@ -537,8 +772,9 @@ io.on('connection', (socket) => {
   });
 
   // 6. استقبال إجابات اللاعبين وحساب النتائج فوراً
-  socket.on('submitAnswer', (data) => {
-    const { roomCode, answerIndex } = data;
+  socket.on('submitAnswer', (data = {}) => {
+    const roomCode = String(data.roomCode || '').trim();
+    const answerIndex = data.answerIndex;
     const room = rooms[roomCode];
 
     if (!room || room.status !== 'playing') return;
@@ -560,50 +796,173 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('disconnect', () => {
-    removeVoiceMember(socket, socket.voiceRoomCode);
+  // ---------- Tile Match (تبادل العناصر بين اللاعبين) ----------
+  socket.on('tileMatchAction', (data = {}) => {
+    const roomCode = String(data.roomCode || '').trim();
+    if (!tileLimiter.hit(socket.id)) {
+      return socket.emit('tileMatchError', { message: 'بطّأ شوية' });
+    }
+    const gameRoom = rooms[roomCode];
+    const voiceRoom = voiceRooms[roomCode];
+    const list = gameRoom
+      ? gameRoom.players
+      : voiceRoom
+        ? voiceRoom.members
+        : null;
+    const owner = gameRoom || voiceRoom;
+    if (!list || !list.some(p => p.id === socket.id)) {
+      return socket.emit('tileMatchError', { message: 'لست داخل هذه الغرفة' });
+    }
+
+    if (data.action !== 'send_item') {
+      return socket.emit('tileMatchError', { message: 'إجراء غير معروف' });
+    }
+    const item = String(data.item == null ? '' : data.item).trim();
+    if (!item || item.length > 16) {
+      return socket.emit('tileMatchError', { message: 'عنصر غير صالح' });
+    }
+    const targetIndex = Number.isInteger(data.targetIndex) ? data.targetIndex : -1;
+    const target = list[targetIndex];
+    if (!target || target.id === socket.id) {
+      return socket.emit('tileMatchError', { message: 'اللاعب المستهدف غير موجود' });
+    }
+
+    if (!owner.tileMatch) owner.tileMatch = { boxes: {} };
+    const box = owner.tileMatch.boxes[target.id] || (owner.tileMatch.boxes[target.id] = []);
+    box.push(item);
+    if (box.length > 50) box.shift();
+
+    io.to(target.id).emit('tileMatchState', { boxes: [box] });
+    socket.emit('tileMatchActionResult', { message: `تم إرسال ${item} إلى ${target.name}` });
+  });
+
+  // ---------- استرجاع الجلسة بعد انقطاع قصير ----------
+  socket.on('resumeSession', (data = {}) => {
+    const token = String(data.token || '');
+    const session = sessions.get(token);
+    if (!session || !session.disconnected || session.socketId === socket.id) return;
+
+    const oldId = session.socketId;
+    if (session.graceTimer) clearTimeout(session.graceTimer);
+
+    // الجلسة الجديدة المؤقتة تتشال، واللاعب يكمل بنفس الـ token والـ playerId
+    sessions.delete(socket.sessionToken);
+    socket.sessionToken = token;
+    socket.playerId = session.playerId;
+    session.socketId = socket.id;
+    session.disconnected = false;
+    session.graceTimer = null;
+
+    const resumed = { roomCode: null, voiceRoomCode: null };
+
     for (const code in rooms) {
       const room = rooms[code];
-      const playerIndex = room.players.findIndex(p => p.id === socket.id);
-
-      if (playerIndex !== -1) {
-        room.players.splice(playerIndex, 1);
-
-        if (room.players.length === 0) {
-          if (room.timer) clearTimeout(room.timer);
-          delete rooms[code];
-        } else {
-          if (room.host === socket.id) {
-            room.host = room.players[0].id;
-            room.players[0].isHost = true;
-            room.players[0].isReady = true;
-          }
-          io.to(code).emit('updatePlayers', room.players);
-        }
-      }
+      const player = room.players.find(p => p.id === oldId);
+      if (!player) continue;
+      player.id = socket.id;
+      player.playerId = socket.playerId;
+      if (room.host === oldId) room.host = socket.id;
+      socket.join(code);
+      resumed.roomCode = code;
+      io.to(code).emit('updatePlayers', room.players);
     }
+
+    const vCode = session.voiceRoomCode;
+    const vRoom = vCode ? voiceRooms[vCode] : null;
+    const member = vRoom && vRoom.members.find(m => m.id === oldId);
+    if (member) {
+      member.id = socket.id;
+      member.playerId = socket.playerId;
+      if (vRoom.host === oldId) vRoom.host = socket.id;
+      socket.join(vCode);
+      socket.voiceRoomCode = vCode;
+      resumed.voiceRoomCode = vCode;
+      // الباقي يشوفوه كأنه خرج ودخل تاني، فيعيدوا اتصال الصوت بالـ id الجديد
+      socket.to(vCode).emit('voiceRoomMemberLeft', oldId);
+      socket.to(vCode).emit('voiceRoomMemberJoined', member);
+      emitVoiceRoomState(vCode);
+    }
+
+    socket.emit('sessionResumed', {
+      ...resumed,
+      oldSocketId: oldId,
+      voiceRoom: member ? voiceRoomSnapshot(vRoom) : null
+    });
+  });
+
+  socket.on('disconnect', () => {
+    const session = sessions.get(socket.sessionToken);
+    const inGameRoom = Object.values(rooms).some(r => r.players.some(p => p.id === socket.id));
+    const inVoiceRoom = !!(socket.voiceRoomCode && voiceRooms[socket.voiceRoomCode]);
+
+    if (!session || (!inGameRoom && !inVoiceRoom)) {
+      if (session) sessions.delete(socket.sessionToken);
+      removeSocketFromRooms(socket.id, socket.voiceRoomCode, socket);
+      return;
+    }
+
+    // مهلة قصيرة عشان لو النت قطع لحظة يرجع لنفس مكانه
+    const socketId = socket.id;
+    const voiceRoomCode = socket.voiceRoomCode;
+    session.disconnected = true;
+    session.voiceRoomCode = voiceRoomCode;
+    session.graceTimer = setTimeout(() => {
+      sessions.delete(socket.sessionToken);
+      removeSocketFromRooms(socketId, voiceRoomCode, null);
+    }, SESSION_GRACE_MS);
   });
 });
 
+function removeSocketFromRooms(socketId, voiceRoomCode, socket) {
+  removeVoiceMemberById(socketId, voiceRoomCode, socket);
+  for (const code in rooms) {
+    const room = rooms[code];
+    const playerIndex = room.players.findIndex(p => p.id === socketId);
+
+    if (playerIndex !== -1) {
+      room.players.splice(playerIndex, 1);
+
+      if (room.players.length === 0) {
+        clearRoomTimers(room);
+        delete rooms[code];
+      } else {
+        if (room.host === socketId) {
+          room.host = room.players[0].id;
+          room.players[0].isHost = true;
+          room.players[0].isReady = true;
+        }
+        io.to(code).emit('updatePlayers', room.players);
+        maybeAdvanceQuestion(code);
+      }
+    }
+  }
+}
+
 function removeVoiceMember(socket, roomCode) {
+  removeVoiceMemberById(socket.id, roomCode, socket);
+}
+
+function removeVoiceMemberById(socketId, roomCode, socket) {
   const room = voiceRooms[roomCode];
   if (!room) return;
 
-  room.members = room.members.filter(member => member.id !== socket.id);
-  socket.leave(roomCode);
-  socket.voiceRoomCode = null;
+  room.members = room.members.filter(member => member.id !== socketId);
+  if (socket) {
+    socket.leave(roomCode);
+    socket.voiceRoomCode = null;
+  }
 
   if (room.members.length === 0) {
     delete voiceRooms[roomCode];
     return;
   }
 
-  if (room.host === socket.id) {
+  if (room.host === socketId) {
     const nextHost = room.members[Math.floor(Math.random() * room.members.length)];
     room.host = nextHost.id;
     room.members.forEach(member => { member.isHost = member.id === nextHost.id; });
   }
-  io.to(roomCode).emit('voiceRoomMemberLeft', socket.id);
+  io.to(roomCode).emit('voiceRoomMemberLeft', socketId);
   emitVoiceRoomState(roomCode);
 }
 
