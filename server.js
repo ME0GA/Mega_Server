@@ -70,6 +70,8 @@ function voiceRoomSnapshot(room) {
     roomName: room.roomName,
     roomType: room.roomType,
     gameType: room.gameType,
+    // A Tile Match lobby is open: anyone entering the room goes straight in.
+    gameOpen: tileMatchOnline.hasLobby(room.roomCode),
     maxMembers: room.maxMembers,
     isPublic: room.isPublic,
     music: room.music || null,
@@ -249,6 +251,14 @@ io.on('connection', (socket) => {
     socket.emit('voiceRoomJoined', voiceRoomSnapshot(room));
     socket.to(roomCode).emit('voiceRoomMemberJoined', member);
     emitVoiceRoomState(roomCode);
+
+    // Someone walked into a room that is already waiting in a Tile Match
+    // lobby (for example a friend who just accepted an invite): pull them
+    // into the lobby and tell their client to open it.
+    const lobby = tileMatchOnline.addMember(roomCode, member);
+    if (lobby) {
+      socket.emit('voiceRoomGameStarted', { roomCode, gameType: 'Tile Match' });
+    }
   });
 
   socket.on('voiceRoomAction', (data = {}) => {
@@ -347,7 +357,13 @@ io.on('connection', (socket) => {
         };
       }
       if (room.gameType === 'Tile Match') {
-        tileMatchOnline.start(roomCode, room.members);
+        // Tile Match opens a lobby first: players see who is in, invite
+        // friends, then the owner starts the race.
+        if (room.maxMembers < tileMatchOnline.MAX_PLAYERS) {
+          room.maxMembers = tileMatchOnline.MAX_PLAYERS;
+        }
+        tileMatchOnline.openLobby(roomCode, room.members, room.host);
+        emitVoiceRoomState(roomCode);
       }
       io.to(roomCode).emit('voiceRoomGameStarted', {
         roomCode,
@@ -603,6 +619,7 @@ function removeVoiceMember(socket, roomCode) {
   if (!room) return;
 
   room.members = room.members.filter(member => member.id !== socket.id);
+  tileMatchOnline.removeMember(roomCode, socket.id);
   socket.leave(roomCode);
   socket.voiceRoomCode = null;
 
