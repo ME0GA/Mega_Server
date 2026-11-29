@@ -1,6 +1,8 @@
-// Tile Match online race (up to 4 players, one big level, same seed for all).
-// Self-contained: server.js only calls attach() on every socket and start()
-// when a room launches Tile Match.
+// Tile Match online: a pre-game lobby (up to 4 players, invites) plus the
+// race itself (one big level, same seed for all).
+// Self-contained: server.js calls attach() on every socket, openLobby() when
+// the room owner picks Tile Match, and addMember/removeMember as people enter
+// or leave the voice room.
 
 const MAX_PLAYERS = 4;
 const RACE_SECONDS = 900;        // length of the big level
@@ -10,7 +12,10 @@ const END_GRACE_MS = 8000;       // after the clock, wait a bit for last results
 const MAX_SNAP_BYTES = 40000;
 
 module.exports = function createTileMatchOnline(io) {
-  const races = new Map(); // roomCode -> race
+  const races = new Map();    // roomCode -> race
+  const lobbies = new Map();  // roomCode -> lobby
+
+  // ---------------------------------------------------------------- helpers
 
   function publicPlayers(race) {
     return race.players.map(p => ({ id: p.id, name: p.name, state: p.state }));
@@ -25,13 +30,127 @@ module.exports = function createTileMatchOnline(io) {
     return !p || p.state !== 'playing';
   }
 
+  function cleanName(name) {
+    return String(name || 'Player').trim().slice(0, 30) || 'Player';
+  }
+
+  // ----------------------------------------------------------------- lobby
+
+  function lobbyView(lobby) {
+    return {
+      roomCode: lobby.roomCode,
+      status: lobby.status, // lobby -> started
+      hostId: lobby.hostId,
+      maxPlayers: MAX_PLAYERS,
+      players: lobby.players.map(p => ({
+        id: p.id,
+        name: p.name,
+        ready: p.ready === true,
+        isHost: p.id === lobby.hostId
+      }))
+    };
+  }
+
+  function broadcastLobby(lobby) {
+    io.to(lobby.roomCode).emit('tileMatchLobby', lobbyView(lobby));
+  }
+
+  function openLobby(roomCode, members, hostId) {
+    const list = (members || []).slice(0, MAX_PLAYERS).map(m => ({
+      id: m.id,
+      playerId: m.playerId,
+      name: cleanName(m.name),
+      ready: m.id === hostId
+    }));
+    const lobby = {
+      roomCode,
+      hostId: hostId || (list[0] && list[0].id) || '',
+      status: 'lobby',
+      players: list
+    };
+    lobbies.set(roomCode, lobby);
+    broadcastLobby(lobby);
+    return lobby;
+  }
+
+  function addMember(roomCode, member) {
+    const lobby = lobbies.get(roomCode);
+    if (!lobby || !member || !member.id) return null;
+    if (lobby.players.some(p => p.id === member.id)) return lobby;
+    if (lobby.players.length >= MAX_PLAYERS) return lobby;
+    lobby.players.push({
+      id: member.id,
+      playerId: member.playerId,
+      name: cleanName(member.name),
+      ready: lobby.status !== 'lobby'
+    });
+    broadcastLobby(lobby);
+    return lobby;
+  }
+
+  function removeMember(roomCode, memberId) {
+    const lobby = lobbies.get(roomCode);
+    if (!lobby) return null;
+    const before = lobby.players.length;
+    lobby.players = lobby.players.filter(p => p.id !== memberId);
+    if (lobby.players.length === before) return lobby;
+    if (lobby.players.length === 0) {
+      lobbies.delete(roomCode);
+      return null;
+    }
+    if (lobby.hostId === memberId) {
+      lobby.hostId = lobby.players[0].id;
+      lobby.players[0].ready = true;
+    }
+    broadcastLobby(lobby);
+    return lobby;
+  }
+
+  function setLobbyReady(roomCode, memberId, ready) {
+    const lobby = lobbies.get(roomCode);
+    if (!lobby || lobby.status !== 'lobby') return;
+    const player = lobby.players.find(p => p.id === memberId);
+    if (!player) return;
+    player.ready = ready === true || memberId === lobby.hostId;
+    broadcastLobby(lobby);
+  }
+
+  function startLobby(roomCode, requesterId) {
+    const lobby = lobbies.get(roomCode);
+    if (!lobby) return { error: 'no lobby' };
+    if (lobby.status !== 'lobby') return { error: 'already started' };
+    if (lobby.hostId !== requesterId) return { error: 'only host' };
+    if (lobby.players.length === 0) return { error: 'no players' };
+    lobby.status = 'started';
+    const race = start(roomCode, lobby.players);
+    io.to(roomCode).emit('tileMatchStart', {
+      roomCode,
+      seed: race.seed,
+      durationSec: RACE_SECONDS,
+      players: race.players.map(p => ({ id: p.id, name: p.name }))
+    });
+    broadcastLobby(lobby);
+    go(race);
+    return { ok: true };
+  }
+
+  function closeLobby(roomCode) {
+    lobbies.delete(roomCode);
+  }
+
+  function hasLobby(roomCode) {
+    return lobbies.has(roomCode);
+  }
+
+  // ------------------------------------------------------------------ race
+
   function start(roomCode, members) {
     const old = races.get(roomCode);
     if (old) clearRace(roomCode);
     const list = (members || []).map(m => ({
       id: m.id,
       playerId: m.playerId,
-      name: String(m.name || 'Player').slice(0, 30)
+      name: cleanName(m.name)
     }));
     const race = {
       roomCode,
@@ -113,6 +232,7 @@ module.exports = function createTileMatchOnline(io) {
   }
 
   function leave(socket, roomCode) {
+    removeMember(roomCode, socket.id);
     const race = races.get(roomCode);
     if (!race) return;
     race.watchers.delete(socket.id);
@@ -132,8 +252,11 @@ module.exports = function createTileMatchOnline(io) {
     checkEnd(race);
   }
 
+  // --------------------------------------------------------------- sockets
+
   function attach(socket) {
     const raceOf = (data) => races.get(String((data && data.roomCode) || '').trim());
+    const lobbyOf = (data) => lobbies.get(String((data && data.roomCode) || '').trim());
 
     socket.on('tileMatchJoin', (data = {}) => {
       const race = raceOf(data);
@@ -175,6 +298,41 @@ module.exports = function createTileMatchOnline(io) {
         total: race.players.length
       });
       if (race.players.every(p => p.ready)) go(race);
+    });
+
+    // ---- lobby events
+    socket.on('tileMatchLobbyJoin', (data = {}) => {
+      const lobby = lobbyOf(data);
+      if (!lobby) return socket.emit('tileMatchError', { message: 'no lobby' });
+      socket.emit('tileMatchLobby', lobbyView(lobby));
+      if (lobby.status === 'started') {
+        const race = raceOf(data);
+        socket.emit('tileMatchStart', {
+          roomCode: lobby.roomCode,
+          seed: race ? race.seed : 0,
+          durationSec: RACE_SECONDS,
+          players: race ? race.players.map(p => ({ id: p.id, name: p.name })) : [],
+          late: true
+        });
+      }
+    });
+
+    socket.on('tileMatchLobbyReady', (data = {}) => {
+      const lobby = lobbyOf(data);
+      if (!lobby) return;
+      setLobbyReady(lobby.roomCode, socket.id, data.ready !== false);
+    });
+
+    socket.on('tileMatchLobbyStart', (data = {}) => {
+      const lobby = lobbyOf(data);
+      if (!lobby) return socket.emit('tileMatchError', { message: 'no lobby' });
+      const result = startLobby(lobby.roomCode, socket.id);
+      if (result.error) socket.emit('tileMatchError', { message: result.error });
+    });
+
+    socket.on('tileMatchLobbyLeave', (data = {}) => {
+      const lobby = lobbyOf(data);
+      if (lobby) removeMember(lobby.roomCode, socket.id);
     });
 
     socket.on('tileMatchState', (data = {}) => {
@@ -230,8 +388,22 @@ module.exports = function createTileMatchOnline(io) {
     socket.on('leaveVoiceRoom', (data = {}) => leave(socket, String((data && data.roomCode) || '').trim()));
     socket.on('disconnect', () => {
       for (const code of Array.from(races.keys())) leave(socket, code);
+      for (const code of Array.from(lobbies.keys())) removeMember(code, socket.id);
     });
   }
 
-  return { attach, start, _races: races, RACE_SECONDS };
+  return {
+    attach,
+    start,
+    openLobby,
+    closeLobby,
+    addMember,
+    removeMember,
+    startLobby,
+    hasLobby,
+    _races: races,
+    _lobbies: lobbies,
+    RACE_SECONDS,
+    MAX_PLAYERS
+  };
 };
