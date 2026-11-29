@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const path = require('path');
 const { Server } = require('socket.io');
 const multer = require('multer');
+const uno = require('./uno');
 
 const app = express();
 const server = http.createServer(app);
@@ -275,7 +276,7 @@ function generateRoomCode() {
 
 // يخفي الحقول الداخلية (timers وغيرها) قبل الإرسال للعملاء
 function publicRoom(room) {
-  const { timer, nextTimer, tileMatch, ...rest } = room;
+  const { timer, nextTimer, tileMatch, uno: unoGame, ...rest } = room;
   return rest;
 }
 
@@ -296,6 +297,22 @@ function passwordMatches(record, password) {
 }
 
 // ---------- جلسات إعادة الاتصال ----------
+const unoLimiter = createLimiter(20, 5 * 1000);
+
+// كل لاعب بيستلم حالة UNO بتاعته هو بس (إيده هو، وعدد كروت الباقي)
+function emitUnoState(roomCode) {
+  const room = rooms[roomCode];
+  if (!room || !room.uno) return;
+  for (const p of room.players) {
+    io.to(p.id).emit('unoState', uno.publicState(room.uno, p.playerId));
+  }
+}
+
+function unoPlayerLeft(room, player) {
+  if (!room.uno || !player) return;
+  uno.removePlayer(room.uno, player.playerId);
+}
+
 const sessions = new Map(); // token -> { socketId, playerId, graceTimer, voiceRoomCode }
 
 function cleanName(value, fallback, max = 30) {
@@ -718,6 +735,7 @@ io.on('connection', (socket) => {
     const room = rooms[roomCode];
     if (room) {
       socket.leave(roomCode);
+      unoPlayerLeft(room, room.players.find(p => p.id === socket.id));
       room.players = room.players.filter(p => p.id !== socket.id);
 
       if (room.players.length === 0) {
@@ -730,6 +748,7 @@ io.on('connection', (socket) => {
           room.players[0].isReady = true;
         }
         io.to(roomCode).emit('updatePlayers', room.players);
+        emitUnoState(roomCode);
         maybeAdvanceQuestion(roomCode);
       }
     }
@@ -837,6 +856,55 @@ io.on('connection', (socket) => {
   });
 
   // ---------- استرجاع الجلسة بعد انقطاع قصير ----------
+  // ===== UNO على السيرفر: الخلط والتوزيع والأدوار كلها هنا =====
+  function unoContext(data) {
+    const roomCode = String(data.roomCode || '').trim();
+    const room = rooms[roomCode];
+    if (!room || !room.uno) return null;
+    const me = room.players.find((p) => p.id === socket.id);
+    if (!me) return null;
+    return { roomCode, room, me };
+  }
+
+  socket.on('unoStart', (data = {}) => {
+    const roomCode = String(data.roomCode || '').trim();
+    const room = rooms[roomCode];
+    if (!room) return socket.emit('unoError', { message: 'الغرفة مش موجودة' });
+    if (room.host !== socket.id) {
+      return socket.emit('unoError', { message: 'الهوست بس يبدأ اللعبة' });
+    }
+    if (room.players.length < 2) {
+      return socket.emit('unoError', { message: 'محتاج لاعبين على الأقل' });
+    }
+    room.uno = uno.createGame(room.players.map((p) => ({ id: p.playerId, name: p.name })));
+    room.status = 'playing';
+    emitUnoState(roomCode);
+  });
+
+  socket.on('unoPlay', (data = {}) => {
+    if (!unoLimiter.allowed(clientKey(socket))) return;
+    const ctx = unoContext(data);
+    if (!ctx) return socket.emit('unoError', { message: 'مفيش لعبة UNO' });
+    const res = uno.play(ctx.room.uno, ctx.me.playerId, String(data.cardId || ''), data.chosenColor);
+    if (!res.ok) return socket.emit('unoError', { message: res.error });
+    emitUnoState(ctx.roomCode);
+  });
+
+  socket.on('unoDraw', (data = {}) => {
+    if (!unoLimiter.allowed(clientKey(socket))) return;
+    const ctx = unoContext(data);
+    if (!ctx) return socket.emit('unoError', { message: 'مفيش لعبة UNO' });
+    const res = uno.draw(ctx.room.uno, ctx.me.playerId);
+    if (!res.ok) return socket.emit('unoError', { message: res.error });
+    emitUnoState(ctx.roomCode);
+  });
+
+  socket.on('unoSync', (data = {}) => {
+    const ctx = unoContext(data);
+    if (!ctx) return;
+    socket.emit('unoState', uno.publicState(ctx.room.uno, ctx.me.playerId));
+  });
+
   socket.on('resumeSession', (data = {}) => {
     const token = String(data.token || '');
     const session = sessions.get(token);
@@ -865,6 +933,7 @@ io.on('connection', (socket) => {
       socket.join(code);
       resumed.roomCode = code;
       io.to(code).emit('updatePlayers', room.players);
+      emitUnoState(code);
     }
 
     const vCode = session.voiceRoomCode;
@@ -920,6 +989,7 @@ function removeSocketFromRooms(socketId, voiceRoomCode, socket) {
     const playerIndex = room.players.findIndex(p => p.id === socketId);
 
     if (playerIndex !== -1) {
+      unoPlayerLeft(room, room.players[playerIndex]);
       room.players.splice(playerIndex, 1);
 
       if (room.players.length === 0) {
@@ -932,6 +1002,7 @@ function removeSocketFromRooms(socketId, voiceRoomCode, socket) {
           room.players[0].isReady = true;
         }
         io.to(code).emit('updatePlayers', room.players);
+        emitUnoState(code);
         maybeAdvanceQuestion(code);
       }
     }
