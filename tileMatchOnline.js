@@ -4,7 +4,9 @@
 // the room owner picks Tile Match, and addMember/removeMember as people enter
 // or leave the voice room.
 
-const MAX_PLAYERS = 4;
+const MAX_PLAYERS = 8;
+const MIN_PLAYERS = 2;
+const DEFAULT_PLAYERS = 4;
 const RACE_SECONDS = 900;        // length of the big level
 const GO_DELAY_MS = 3000;        // countdown shown on the clients
 const READY_TIMEOUT_MS = 120000; // start anyway if someone stays in the tutorial
@@ -34,6 +36,13 @@ module.exports = function createTileMatchOnline(io) {
     return String(name || 'Player').trim().slice(0, 30) || 'Player';
   }
 
+  /** The player count the leader picked for a game: 2 to 8. */
+  function clampPlayers(value) {
+    const n = Math.floor(Number(value));
+    if (!Number.isFinite(n) || n <= 0) return DEFAULT_PLAYERS;
+    return Math.min(MAX_PLAYERS, Math.max(MIN_PLAYERS, n));
+  }
+
   // ----------------------------------------------------------------- lobby
 
   function lobbyView(lobby) {
@@ -41,7 +50,7 @@ module.exports = function createTileMatchOnline(io) {
       roomCode: lobby.roomCode,
       status: lobby.status, // lobby -> started
       hostId: lobby.hostId,
-      maxPlayers: MAX_PLAYERS,
+      maxPlayers: lobby.maxPlayers,
       players: lobby.players.map(p => ({
         id: p.id,
         name: p.name,
@@ -55,8 +64,9 @@ module.exports = function createTileMatchOnline(io) {
     io.to(lobby.roomCode).emit('tileMatchLobby', lobbyView(lobby));
   }
 
-  function openLobby(roomCode, members, hostId) {
-    const list = (members || []).slice(0, MAX_PLAYERS).map(m => ({
+  function openLobby(roomCode, members, hostId, maxPlayers) {
+    const seats = clampPlayers(maxPlayers);
+    const list = (members || []).slice(0, seats).map(m => ({
       id: m.id,
       playerId: m.playerId,
       name: cleanName(m.name),
@@ -66,6 +76,7 @@ module.exports = function createTileMatchOnline(io) {
       roomCode,
       hostId: hostId || (list[0] && list[0].id) || '',
       status: 'lobby',
+      maxPlayers: seats,
       players: list
     };
     lobbies.set(roomCode, lobby);
@@ -77,7 +88,7 @@ module.exports = function createTileMatchOnline(io) {
     const lobby = lobbies.get(roomCode);
     if (!lobby || !member || !member.id) return null;
     if (lobby.players.some(p => p.id === member.id)) return lobby;
-    if (lobby.players.length >= MAX_PLAYERS) return lobby;
+    if (lobby.players.length >= lobby.maxPlayers) return lobby;
     lobby.players.push({
       id: member.id,
       playerId: member.playerId,
@@ -106,6 +117,18 @@ module.exports = function createTileMatchOnline(io) {
     return lobby;
   }
 
+  /** Leadership moved in the voice room: the lobby's owner moves with it, so
+   *  the same person controls the room and the game. */
+  function setLobbyHost(roomCode, hostId) {
+    const lobby = lobbies.get(roomCode);
+    if (!lobby || !hostId || lobby.hostId === hostId) return lobby || null;
+    if (!lobby.players.some(p => p.id === hostId)) return lobby;
+    lobby.hostId = hostId;
+    lobby.players.forEach(p => { if (p.id === hostId) p.ready = true; });
+    broadcastLobby(lobby);
+    return lobby;
+  }
+
   function setLobbyReady(roomCode, memberId, ready) {
     const lobby = lobbies.get(roomCode);
     if (!lobby || lobby.status !== 'lobby') return;
@@ -122,7 +145,7 @@ module.exports = function createTileMatchOnline(io) {
     if (lobby.hostId !== requesterId) return { error: 'only host' };
     if (lobby.players.length === 0) return { error: 'no players' };
     lobby.status = 'started';
-    const race = start(roomCode, lobby.players);
+    const race = start(roomCode, lobby.players, lobby.maxPlayers);
     io.to(roomCode).emit('tileMatchStart', {
       roomCode,
       seed: race.seed,
@@ -144,7 +167,8 @@ module.exports = function createTileMatchOnline(io) {
 
   // ------------------------------------------------------------------ race
 
-  function start(roomCode, members) {
+  function start(roomCode, members, maxPlayers) {
+    const seats = clampPlayers(maxPlayers);
     const old = races.get(roomCode);
     if (old) clearRace(roomCode);
     const list = (members || []).map(m => ({
@@ -156,10 +180,10 @@ module.exports = function createTileMatchOnline(io) {
       roomCode,
       seed: Math.floor(Math.random() * 2147483646) + 1,
       status: 'waiting', // waiting -> racing -> done
-      players: list.slice(0, MAX_PLAYERS).map(m => ({
+      players: list.slice(0, seats).map(m => ({
         ...m, ready: false, progress: 0, state: 'playing', rank: 0, finishOrder: 0, snap: null
       })),
-      extraIds: new Set(list.slice(MAX_PLAYERS).map(m => m.id)),
+      extraIds: new Set(list.slice(seats).map(m => m.id)),
       watchers: new Map(), // watcher socket id -> target id
       winners: 0,
       startAt: 0,
@@ -399,11 +423,15 @@ module.exports = function createTileMatchOnline(io) {
     closeLobby,
     addMember,
     removeMember,
+    setLobbyHost,
     startLobby,
     hasLobby,
+    clampPlayers,
     _races: races,
     _lobbies: lobbies,
     RACE_SECONDS,
-    MAX_PLAYERS
+    MAX_PLAYERS,
+    MIN_PLAYERS,
+    DEFAULT_PLAYERS
   };
 };
