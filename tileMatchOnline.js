@@ -13,7 +13,10 @@ const READY_TIMEOUT_MS = 120000; // start anyway if someone stays in the tutoria
 const END_GRACE_MS = 8000;       // after the clock, wait a bit for last results
 const MAX_SNAP_BYTES = 40000;
 
-module.exports = function createTileMatchOnline(io) {
+module.exports = function createTileMatchOnline(io, deps = {}) {
+  const getVoiceRoom = deps && typeof deps.getVoiceRoom === 'function'
+    ? deps.getVoiceRoom
+    : () => null;
   const races = new Map();    // roomCode -> race
   const lobbies = new Map();  // roomCode -> lobby
 
@@ -348,9 +351,28 @@ module.exports = function createTileMatchOnline(io) {
     });
 
     socket.on('tileMatchLobbyStart', (data = {}) => {
-      const lobby = lobbyOf(data);
+      const code = String((data && data.roomCode) || '').trim();
+      let lobby = lobbies.get(code);
+      if (!lobby) {
+        // The lobby can vanish (server restart, or everyone briefly
+        // disconnecting) while the voice room lives on: reopen it on the fly
+        // so the leader's start button never dies without a word.
+        const room = getVoiceRoom(code);
+        if (room && room.host === socket.id && room.gameType === 'Tile Match') {
+          lobby = openLobby(code, room.members, room.host, room.gamePlayers);
+        }
+      }
       if (!lobby) return socket.emit('tileMatchError', { message: 'no lobby' });
-      const result = startLobby(lobby.roomCode, socket.id);
+      let result = startLobby(lobby.roomCode, socket.id);
+      if (result.error === 'only host') {
+        // Lobby leadership can lag the voice room's after a reconnect
+        // (socket ids change): when the room says this player leads, sync.
+        const room = getVoiceRoom(lobby.roomCode);
+        if (room && room.host === socket.id) {
+          setLobbyHost(lobby.roomCode, socket.id);
+          result = startLobby(lobby.roomCode, socket.id);
+        }
+      }
       if (result.error) socket.emit('tileMatchError', { message: result.error });
     });
 
