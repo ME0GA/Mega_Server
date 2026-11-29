@@ -186,7 +186,9 @@ function endGame(roomCode) {
   room.currentQuestionIndex = 0;
 }
 
-const tileMatchOnline = createTileMatchOnline(io);
+const tileMatchOnline = createTileMatchOnline(io, {
+  getVoiceRoom: (code) => voiceRooms[code] || null
+});
 
 io.on('connection', (socket) => {
   console.log('⚡ Player connected:', socket.id);
@@ -288,6 +290,44 @@ io.on('connection', (socket) => {
       // Leadership carries into an open game lobby too: the new leader is the
       // one who starts the race.
       tileMatchOnline.setLobbyHost(roomCode, room.host);
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
+    if (action === 'kickMember') {
+      if (room.host !== socket.id) {
+        return socket.emit('voiceRoomError', 'المالك فقط يستطيع طرد الأعضاء');
+      }
+      const kickedId = String(data.memberId || '');
+      const kicked = room.members.find(item => item.id === kickedId);
+      if (!kicked || kickedId === room.host) return;
+      const kickedSocket = io.sockets.sockets.get(kickedId);
+      if (kickedSocket) {
+        kickedSocket.emit('voiceRoomKicked', {
+          roomCode,
+          roomName: room.roomName
+        });
+        removeVoiceMember(kickedSocket, roomCode);
+      } else {
+        room.members = room.members.filter(item => item.id !== kickedId);
+        tileMatchOnline.removeMember(roomCode, kickedId);
+        emitVoiceRoomState(roomCode);
+      }
+      return;
+    }
+
+    if (action === 'setMemberMuted') {
+      if (room.host !== socket.id) {
+        return socket.emit('voiceRoomError', 'المالك فقط يستطيع كتم الأعضاء');
+      }
+      const mutedMember = room.members.find(
+        item => item.id === String(data.memberId || '')
+      );
+      if (!mutedMember) return;
+      mutedMember.isMuted = data.isMuted === true;
+      io.to(mutedMember.id).emit('voiceRoomForceMuted', {
+        isMuted: mutedMember.isMuted
+      });
       emitVoiceRoomState(roomCode);
       return;
     }
