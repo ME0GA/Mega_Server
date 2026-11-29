@@ -72,6 +72,7 @@ function voiceRoomSnapshot(room) {
     gameType: room.gameType,
     // A Tile Match lobby is open: anyone entering the room goes straight in.
     gameOpen: tileMatchOnline.hasLobby(room.roomCode),
+    gamePlayers: room.gamePlayers || 0,
     maxMembers: room.maxMembers,
     isPublic: room.isPublic,
     music: room.music || null,
@@ -205,6 +206,8 @@ io.on('connection', (socket) => {
       gameType: String(data.gameType || 'Quiz Game'),
       password: String(data.password || ''),
       maxMembers: Math.min(Math.max(Number(data.maxMembers) || 2, 2), 10),
+      // How many players the room's game takes (2 to 8), picked by the leader.
+      gamePlayers: tileMatchOnline.clampPlayers(data.gamePlayers),
       isPublic: data.isPublic !== false,
       music: null,
       host: socket.id,
@@ -282,6 +285,9 @@ io.on('connection', (socket) => {
       if (!nextHost) return;
       room.members.forEach(item => { item.isHost = item.id === nextHost.id; });
       room.host = nextHost.id;
+      // Leadership carries into an open game lobby too: the new leader is the
+      // one who starts the race.
+      tileMatchOnline.setLobbyHost(roomCode, room.host);
       emitVoiceRoomState(roomCode);
       return;
     }
@@ -333,11 +339,15 @@ io.on('connection', (socket) => {
         return socket.emit('voiceRoomError', 'المالك فقط يستطيع بدء اللعبة');
       }
       room.gameType = String(data.gameType || room.gameType || 'Quiz Game');
+      const wantedPlayers = tileMatchOnline.clampPlayers(
+        data.maxPlayers || room.gamePlayers || room.maxMembers
+      );
+      room.gamePlayers = wantedPlayers;
       if (room.gameType === 'Quiz Game') {
         rooms[roomCode] = {
           host: room.host,
           gameType: room.gameType,
-          maxPlayers: room.maxMembers,
+          maxPlayers: wantedPlayers,
           allowChat: true,
           allowMic: true,
           isPublic: room.isPublic,
@@ -358,11 +368,12 @@ io.on('connection', (socket) => {
       }
       if (room.gameType === 'Tile Match') {
         // Tile Match opens a lobby first: players see who is in, invite
-        // friends, then the owner starts the race.
-        if (room.maxMembers < tileMatchOnline.MAX_PLAYERS) {
-          room.maxMembers = tileMatchOnline.MAX_PLAYERS;
+        // friends, then the leader starts the race. The leader picks how many
+        // players the race takes (2 to 8).
+        if (room.maxMembers < wantedPlayers) {
+          room.maxMembers = Math.min(wantedPlayers, 10);
         }
-        tileMatchOnline.openLobby(roomCode, room.members, room.host);
+        tileMatchOnline.openLobby(roomCode, room.members, room.host, wantedPlayers);
         emitVoiceRoomState(roomCode);
       }
       io.to(roomCode).emit('voiceRoomGameStarted', {
@@ -632,6 +643,7 @@ function removeVoiceMember(socket, roomCode) {
     const nextHost = room.members[Math.floor(Math.random() * room.members.length)];
     room.host = nextHost.id;
     room.members.forEach(member => { member.isHost = member.id === nextHost.id; });
+    tileMatchOnline.setLobbyHost(roomCode, room.host);
   }
   io.to(roomCode).emit('voiceRoomMemberLeft', socket.id);
   emitVoiceRoomState(roomCode);
