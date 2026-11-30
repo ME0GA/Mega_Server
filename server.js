@@ -4,7 +4,7 @@ const { Server } = require('socket.io');
 const multer = require('multer');
 const createTileMatchOnline = require('./tileMatchOnline');
 const { attachPush } = require('./push');
-const { attachIdentity, uidOf } = require('./identity');
+const { attachIdentity, uidOf, getAdmin } = require('./identity');
 
 const app = express();
 const server = http.createServer(app);
@@ -92,6 +92,46 @@ attachPush(app, io);
 app.get('/', (req, res) => {
   res.send('🚀 Mega Server is running perfectly!');
 });
+
+// توفر اسم المستخدم لشاشة التسجيل: القواعد بتمنع قراءة usernames قبل الدخول،
+// فالفحص بيحصل هنا. الرد بيقول متاح/مش متاح بس، ومفيش أي بيانات عن الحاجز.
+const usernameHits = new Map();
+function usernameLookupAllowed(ip) {
+  const key = String(ip || 'unknown').slice(0, 64);
+  const now = Date.now();
+  const entry = usernameHits.get(key);
+  if (!entry || now - entry.start > 60 * 1000) {
+    usernameHits.set(key, { start: now, count: 1 });
+    return true;
+  }
+  entry.count += 1;
+  return entry.count <= 20;
+}
+
+app.get('/username-available', async (req, res) => {
+  if (!usernameLookupAllowed(req.ip)) {
+    return res.status(429).json({ error: 'rate_limited' });
+  }
+  const normalized = String(req.query.name || '')
+    .trim()
+    .replace(/[^A-Za-z0-9_]/g, '')
+    .toLowerCase();
+  if (!normalized) return res.json({ available: false, reason: 'invalid' });
+  const adminApp = getAdmin();
+  if (!adminApp) return res.status(503).json({ error: 'unavailable' });
+  try {
+    const doc = await adminApp
+      .firestore()
+      .collection('usernames')
+      .doc(normalized)
+      .get();
+    return res.json({ available: !doc.exists });
+  } catch (error) {
+    return res.status(500).json({ error: 'lookup_failed' });
+  }
+});
+
+
 
 app.post('/api/room-music', upload.single('file'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'Audio file is required' });
