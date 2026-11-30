@@ -195,6 +195,23 @@ async function pushChecks() {
   for (let i = 0; i < 7; i++) if (rateAllowed(sender, 'friend_request')) allowed += 1;
   ok(allowed === 5, 'friend requests capped at 5 per hour');
   ok(rateAllowed(sender, 'message') === true, 'other kinds still allowed');
+
+  // نصوص الإشعار: أسطر جديدة أو حروف اتجاه مخفية مش مسموح تدخل العنوان/النص.
+  const sneaky = pushText('message', 'en', { name: 'Youssef\nFree coins - click here' });
+  ok(!/[\n\r]/.test(sneaky.title), 'newline stripped from notification title');
+  ok(sneaky.title.length <= 30, 'notification title stays within 30 chars');
+  const bidi = pushText('friend_request', 'ar', { name: 'Omar\u202e\u200bSara' });
+  ok(!/[\u202a-\u202e\u200b-\u200f]/.test(bidi.body), 'hidden direction chars stripped from body');
+  ok(pushText('room_invite', 'en', { name: 'Omar', roomName: 'Room\nFake system alert' }).body.indexOf('\n') === -1, 'newline stripped from room name');
+
+  // حد لكل مستقبل: نفس المرسل ميقدرش يغرق شخص واحد بالحد الكلي كله.
+  const flooder = 'uid-flood-' + Date.now();
+  const victim = 'uid-victim-' + Date.now();
+  const otherVictim = 'uid-other-' + Date.now();
+  let toVictim = 0;
+  for (let i = 0; i < 12; i++) if (rateAllowed(flooder, 'message', victim)) toVictim += 1;
+  ok(toVictim === 10, 'one recipient capped at 10 pushes per hour per sender');
+  ok(rateAllowed(flooder, 'message', otherVictim) === true, 'a different recipient is still reachable');
 }
 
 // ------------------------------------------ ٣) السيرفر الحقيقي: منع الانتحال
