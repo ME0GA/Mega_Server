@@ -396,6 +396,20 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       if (result.error) socket.emit('tileMatchError', { message: result.error });
     });
 
+    socket.on('tileMatchEmote', (data = {}) => {
+      const code = String((data && data.roomCode) || '').trim();
+      if (!code) return;
+      const emoji = String((data && data.emoji) || '').slice(0, 8);
+      if (!emoji) return;
+      const lobby = lobbies.get(code);
+      const me = lobby && lobby.players.find(p => p.id === socket.id);
+      io.to(code).emit('tileMatchEmote', {
+        id: socket.id,
+        name: me ? me.name : '',
+        emoji
+      });
+    });
+
     socket.on('tileMatchLobbyReset', (data = {}) => {
       const lobby = lobbyOf(data);
       if (!lobby) return socket.emit('tileMatchError', { message: 'no lobby' });
