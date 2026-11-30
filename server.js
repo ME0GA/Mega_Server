@@ -9,11 +9,50 @@ const app = express();
 const server = http.createServer(app);
 app.set('trust proxy', 1);
 
+// Socket.IO listeners run unguarded: one malformed message used to throw an
+// uncaught error and take the whole server (and every live room) down with it.
+// These two handlers keep the process alive and leave a line in the log.
+process.on('uncaughtException', (error) => {
+  console.error('uncaughtException:', error && error.message ? error.message : error);
+});
+process.on('unhandledRejection', (error) => {
+  console.error('unhandledRejection:', error && error.message ? error.message : error);
+});
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024 }
 });
 const musicFiles = new Map();
+// Room music lives in memory, so it needs a ceiling: without one, anyone can
+// fill the container by uploading until the process dies.
+const MAX_STORED_MUSIC_BYTES = 200 * 1024 * 1024;
+const MAX_MUSIC_FILES = 60;
+const MUSIC_MIME = /^audio\/[a-z0-9.+-]+$/i;
+const UPLOAD_WINDOW_MS = 10 * 60 * 1000;
+const UPLOAD_MAX_PER_WINDOW = 10;
+const uploadHits = new Map();
+let storedMusicBytes = 0;
+
+function trimStoredMusic() {
+  while (musicFiles.size > MAX_MUSIC_FILES || storedMusicBytes > MAX_STORED_MUSIC_BYTES) {
+    const oldest = musicFiles.keys().next();
+    if (oldest.done) break;
+    const item = musicFiles.get(oldest.value);
+    if (item) storedMusicBytes -= item.buffer.length;
+    musicFiles.delete(oldest.value);
+  }
+}
+
+function uploadAllowed(ip) {
+  const key = String(ip || 'unknown');
+  const now = Date.now();
+  const hits = (uploadHits.get(key) || []).filter((at) => now - at < UPLOAD_WINDOW_MS);
+  if (hits.length >= UPLOAD_MAX_PER_WINDOW) return false;
+  hits.push(now);
+  uploadHits.set(key, hits);
+  return true;
+}
 
 // نفس قائمة الكلمات الممنوعة اللي في التطبيق، والفلتر هنا كمان عشان أي رسالة
 // توصل للسيرفر تتفحص قبل ما تتبعت لغرفة كاملة.
@@ -52,13 +91,23 @@ app.get('/', (req, res) => {
 
 app.post('/api/room-music', upload.single('file'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'Audio file is required' });
+  if (!uploadAllowed(req.ip)) {
+    return res.status(429).json({ error: 'too many uploads, try later' });
+  }
+  // Only real audio: the file is served back from this origin, so an HTML or
+  // SVG payload would run as a page here.
+  if (!MUSIC_MIME.test(String(req.file.mimetype || ''))) {
+    return res.status(415).json({ error: 'audio files only' });
+  }
 
   const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   musicFiles.set(id, {
     buffer: req.file.buffer,
-    contentType: req.file.mimetype || 'audio/mpeg',
-    name: req.file.originalname
+    contentType: String(req.file.mimetype),
+    name: String(req.file.originalname || 'music').slice(0, 80)
   });
+  storedMusicBytes += req.file.buffer.length;
+  trimStoredMusic();
 
   const baseUrl = process.env.PUBLIC_SERVER_URL || `${req.protocol}://${req.get('host')}`;
   res.json({
@@ -71,7 +120,10 @@ app.post('/api/room-music', upload.single('file'), (req, res) => {
 app.get('/room-music/:id', (req, res) => {
   const music = musicFiles.get(req.params.id);
   if (!music) return res.status(404).send('Music file not found');
-  res.set('Content-Type', music.contentType);
+  const safeType = MUSIC_MIME.test(music.contentType) ? music.contentType : 'application/octet-stream';
+  res.set('Content-Type', safeType);
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('Content-Disposition', `inline; filename="${music.name.replace(/[^a-zA-Z0-9._-]/g, '_')}"`);
   res.set('Accept-Ranges', 'bytes');
   res.send(music.buffer);
 });
@@ -107,8 +159,17 @@ function emitVoiceRoomState(roomCode) {
   }
 }
 
+// Player ids are handed to clients and used to address players, so two live
+// sockets must never share one.
+const usedPlayerIds = new Set();
+
 function generatePlayerId() {
-  return Math.floor(10000000 + Math.random() * 90000000).toString();
+  let playerId = '';
+  do {
+    playerId = Math.floor(10000000 + Math.random() * 90000000).toString();
+  } while (usedPlayerIds.has(playerId));
+  usedPlayerIds.add(playerId);
+  return playerId;
 }
 
 // بنك أسئلة تجريبي لـ Quiz Game
@@ -249,6 +310,16 @@ io.on('connection', (socket) => {
   });
 
   socket.on('joinVoiceRoom', (data = {}) => {
+    // Four-digit codes are guessable: cap the attempts one socket can make.
+    const now = Date.now();
+    if (!socket.joinWindowStart || now - socket.joinWindowStart > 60000) {
+      socket.joinWindowStart = now;
+      socket.joinAttempts = 0;
+    }
+    socket.joinAttempts = (socket.joinAttempts || 0) + 1;
+    if (socket.joinAttempts > 30) {
+      return socket.emit('voiceRoomError', 'too many attempts, try again shortly');
+    }
     const roomCode = String(data.roomCode || '').trim();
     const room = voiceRooms[roomCode];
     if (!room) return socket.emit('voiceRoomError', 'الغرفة الصوتية غير موجودة');
@@ -441,12 +512,16 @@ io.on('connection', (socket) => {
 
     if (['voiceOffer', 'voiceAnswer', 'voiceIceCandidate'].includes(action)) {
       const targetId = String(data.targetId || '');
-      if (targetId) {
-        io.to(targetId).emit(action, {
+      // Relay only to a member of this room: otherwise any socket could push
+      // signalling at players it shares no room with.
+      const target = room.members.find(item => item.id === targetId);
+      if (target) {
+        io.to(target.id).emit(action, {
           senderId: socket.id,
           payload: data.payload
         });
       }
+      return;
     }
   });
 
@@ -455,8 +530,8 @@ io.on('connection', (socket) => {
   });
 
   // 1. إنشاء غرفة
-  socket.on('createRoom', (data) => {
-    const roomCode = generateRoomCode();
+  socket.on('createRoom', (data = {}) => {
+    const roomCode = generateUniqueRoomCode();
     const playerName = data.playerName || 'Player 1';
 
     rooms[roomCode] = {
@@ -496,7 +571,7 @@ io.on('connection', (socket) => {
   });
 
   // 2. الانضمام لغرفة
-  socket.on('joinRoom', (data) => {
+  socket.on('joinRoom', (data = {}) => {
     const { roomCode, playerName } = data;
     const room = rooms[roomCode];
 
@@ -531,7 +606,7 @@ io.on('connection', (socket) => {
   });
 
   // 3. تغيير حالة Ready
-  socket.on('toggleReady', (data) => {
+  socket.on('toggleReady', (data = {}) => {
     const { roomCode } = data;
     const room = rooms[roomCode];
     if (room) {
@@ -544,7 +619,7 @@ io.on('connection', (socket) => {
   });
 
   // 4. خروج اللاعب
-  socket.on('leaveRoom', (data) => {
+  socket.on('leaveRoom', (data = {}) => {
     const { roomCode } = data;
     const room = rooms[roomCode];
     if (room) {
@@ -566,7 +641,7 @@ io.on('connection', (socket) => {
   });
 
   // 5. بدء اللعبة
-  socket.on('startGame', (data) => {
+  socket.on('startGame', (data = {}) => {
     const { roomCode } = data;
     const room = rooms[roomCode];
 
@@ -608,7 +683,7 @@ io.on('connection', (socket) => {
   });
 
   // 6. استقبال إجابات اللاعبين وحساب النتائج فوراً
-  socket.on('submitAnswer', (data) => {
+  socket.on('submitAnswer', (data = {}) => {
     const { roomCode, answerIndex } = data;
     const room = rooms[roomCode];
 
@@ -632,6 +707,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
+    if (socket.playerId) usedPlayerIds.delete(socket.playerId);
     removeVoiceMember(socket, socket.voiceRoomCode);
     for (const code in rooms) {
       const room = rooms[code];
@@ -670,7 +746,16 @@ function removeVoiceMember(socket, roomCode) {
     if (room.rejoinTimer) clearTimeout(room.rejoinTimer);
     room.rejoinTimer = setTimeout(() => {
       const still = voiceRooms[roomCode];
-      if (still && still.members.length === 0) delete voiceRooms[roomCode];
+      if (still && still.members.length === 0) {
+        delete voiceRooms[roomCode];
+        // The quiz room is keyed by the same code and would keep a timer and
+        // its players alive after the voice room is gone.
+        const quiz = rooms[roomCode];
+        if (quiz) {
+          if (quiz.timer) clearTimeout(quiz.timer);
+          delete rooms[roomCode];
+        }
+      }
     }, 60000);
     return;
   }
