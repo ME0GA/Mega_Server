@@ -196,7 +196,9 @@ function voiceRoomSnapshot(room) {
     maxMembers: room.maxMembers,
     isPublic: room.isPublic,
     music: room.music || null,
-    members: room.members
+    members: room.members,
+    seats: room.seats || [],
+    lockedSeats: room.lockedSeats || []
   };
 }
 
@@ -351,6 +353,8 @@ io.on('connection', (socket) => {
       maxMembers: Math.min(Math.max(Number(data.maxMembers) || 2, 2), 10),
       isPublic: data.isPublic !== false,
       music: null,
+      seats: new Array(8).fill(null),
+      lockedSeats: new Array(8).fill(false),
       host: socket.id,
       members: [{
         id: socket.id,
@@ -396,6 +400,7 @@ io.on('connection', (socket) => {
       : null;
     if (existing) {
       const wasHost = existing.isHost || room.host === existing.id;
+      const oldSocketId = existing.id;
       existing.id = socket.id;
       existing.playerId = socket.playerId;
       existing.name = String(data.playerName || existing.name || 'Guest')
@@ -403,6 +408,9 @@ io.on('connection', (socket) => {
         .slice(0, 30);
       existing.isSpeaking = false;
       if (wasHost) room.host = socket.id;
+      if (room.seats) {
+        room.seats = room.seats.map((s) => (s === oldSocketId ? socket.id : s));
+      }
       if (room.rejoinTimer) {
         clearTimeout(room.rejoinTimer);
         room.rejoinTimer = null;
@@ -428,6 +436,12 @@ io.on('connection', (socket) => {
       isSpeaking: false
     };
     room.members.push(member);
+    if (room.seats) {
+      const free = room.seats.findIndex(
+        (s, i) => s === null && !(room.lockedSeats && room.lockedSeats[i])
+      );
+      if (free !== -1) room.seats[free] = socket.id;
+    }
     socket.join(roomCode);
     socket.voiceRoomCode = roomCode;
     socket.emit('voiceRoomJoined', voiceRoomSnapshot(room));
@@ -465,8 +479,79 @@ io.on('connection', (socket) => {
       }
       const nextHost = room.members.find(item => item.id === String(data.memberId || ''));
       if (!nextHost) return;
+      const prevHostId = room.host;
       room.members.forEach(item => { item.isHost = item.id === nextHost.id; });
       room.host = nextHost.id;
+      if (room.seats) {
+        room.seats = room.seats.map((s) => (s === nextHost.id ? null : s));
+        const freeSeat = room.seats.findIndex(
+          (s, i) => s === null && !(room.lockedSeats && room.lockedSeats[i])
+        );
+        if (freeSeat !== -1) room.seats[freeSeat] = prevHostId;
+      }
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
+    if (action === 'setMemberMuted') {
+      if (room.host !== socket.id) return;
+      const mutedTarget = room.members.find(item => item.id === String(data.memberId || ''));
+      if (!mutedTarget || mutedTarget.id === socket.id || mutedTarget.isHost) return;
+      mutedTarget.isMuted = data.isMuted === true;
+      const mutedSocket = io.sockets.sockets.get(mutedTarget.id);
+      if (mutedSocket) {
+        mutedSocket.emit('voiceRoomForceMuted', {
+          roomCode,
+          isMuted: mutedTarget.isMuted
+        });
+      }
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
+    if (action === 'kickMember') {
+      if (room.host !== socket.id) return;
+      const kicked = room.members.find(item => item.id === String(data.memberId || ''));
+      if (!kicked || kicked.id === socket.id || kicked.isHost) return;
+      room.members = room.members.filter(item => item.id !== kicked.id);
+      if (room.seats) {
+        room.seats = room.seats.map((s) => (s === kicked.id ? null : s));
+      }
+      const kickedSocket = io.sockets.sockets.get(kicked.id);
+      if (kickedSocket) {
+        kickedSocket.leave(roomCode);
+        kickedSocket.voiceRoomCode = null;
+        kickedSocket.emit('voiceRoomKicked', { roomCode });
+      }
+      io.to(roomCode).emit('voiceRoomMemberLeft', kicked.id);
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
+    if (action === 'takeSeat') {
+      if (member.isHost || room.host === socket.id) return;
+      const seatIndex = Number(data.seatIndex);
+      if (!room.seats || !Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex >= room.seats.length) return;
+      if (room.lockedSeats && room.lockedSeats[seatIndex]) {
+        return socket.emit('voiceRoomError', 'الكرسي ده مقفول');
+      }
+      if (room.seats[seatIndex] && room.seats[seatIndex] !== socket.id) {
+        return socket.emit('voiceRoomError', 'الكرسي ده محجوز');
+      }
+      room.seats = room.seats.map((s) => (s === socket.id ? null : s));
+      room.seats[seatIndex] = socket.id;
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
+    if (action === 'lockSeat') {
+      if (room.host !== socket.id) return;
+      const lockIndex = Number(data.seatIndex);
+      if (!room.seats || !Number.isInteger(lockIndex) || lockIndex < 0 || lockIndex >= room.seats.length) return;
+      room.lockedSeats[lockIndex] = data.locked === true;
+      if (room.lockedSeats[lockIndex] && room.seats[lockIndex]) {
+        room.seats[lockIndex] = null;
+      }
       emitVoiceRoomState(roomCode);
       return;
     }
@@ -813,6 +898,9 @@ function removeVoiceMember(socket, roomCode) {
   if (!room) return;
 
   room.members = room.members.filter(member => member.id !== socket.id);
+  if (room.seats) {
+    room.seats = room.seats.map((s) => (s === socket.id ? null : s));
+  }
   socket.leave(roomCode);
   socket.voiceRoomCode = null;
 
@@ -840,6 +928,9 @@ function removeVoiceMember(socket, roomCode) {
     const nextHost = room.members[Math.floor(Math.random() * room.members.length)];
     room.host = nextHost.id;
     room.members.forEach(member => { member.isHost = member.id === nextHost.id; });
+    if (room.seats) {
+      room.seats = room.seats.map((s) => (s === nextHost.id ? null : s));
+    }
   }
   io.to(roomCode).emit('voiceRoomMemberLeft', socket.id);
   emitVoiceRoomState(roomCode);
@@ -853,5 +944,6 @@ server.listen(PORT, '0.0.0.0', () => {
 
 // للاختبارات: بتفتح السيرفر على بورت عشوائي وتقرا العنوان من هنا.
 module.exports = { app, server, io };
+
 
 
