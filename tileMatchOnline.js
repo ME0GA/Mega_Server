@@ -109,15 +109,27 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     const lobby = lobbies.get(roomCode);
     if (!lobby) return null;
     const before = lobby.players.length;
+    const gone = lobby.players.find(p => p.id === memberId);
     lobby.players = lobby.players.filter(p => p.id !== memberId);
     if (lobby.players.length === before) return lobby;
     if (lobby.players.length === 0) {
       lobbies.delete(roomCode);
       return null;
     }
+    // Everyone still in the room hears that this player left, so the seats
+    // update for them straight away instead of on their next reload.
+    if (gone) {
+      io.to(roomCode).emit('tileMatchNotice', { kind: 'left', id: gone.id, name: gone.name });
+    }
     if (lobby.hostId === memberId) {
-      lobby.hostId = lobby.players[0].id;
-      lobby.players[0].ready = true;
+      // Host order is join order: players are appended as they join and the
+      // filter above keeps that order, so players[0] is the player who joined
+      // right after the old host. If that one leaves later this runs again and
+      // hands the room to the next in line, so leadership walks down the list.
+      const nextHost = lobby.players[0];
+      lobby.hostId = nextHost.id;
+      nextHost.ready = true;
+      io.to(roomCode).emit('tileMatchNotice', { kind: 'host', id: nextHost.id, name: nextHost.name });
     }
     broadcastLobby(lobby);
     return lobby;
@@ -295,6 +307,12 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     }
     if (p.state === 'playing') {
       markDone(race, p, 'left');
+    }
+    // A race with one player left has nobody to race against: that player
+    // takes it by walkover so the room ends on a result instead of hanging.
+    const stillPlaying = race.players.filter(x => x.state === 'playing');
+    if (race.status === 'racing' && stillPlaying.length === 1 && race.players.length > 1) {
+      markDone(race, stillPlaying[0], 'won');
     }
     checkEnd(race);
   }
