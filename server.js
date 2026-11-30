@@ -5,7 +5,7 @@ const multer = require('multer');
 const createTileMatchOnline = require('./tileMatchOnline');
 const { attachPush } = require('./push');
 const { attachIdentity, uidOf, getAdmin } = require('./identity');
-const { startUnoRoomSweep } = require('./unoRoomSweep');
+const { startUnoRoomSweep, sweepStatus } = require('./unoRoomSweep');
 
 const app = express();
 const server = http.createServer(app);
@@ -108,6 +108,11 @@ function usernameLookupAllowed(ip) {
   entry.count += 1;
   return entry.count <= 20;
 }
+
+app.get('/uno-sweep-status', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json(sweepStatus());
+});
 
 app.get('/username-available', async (req, res) => {
   // The app is served from kivoo-kivoo.web.app, so the browser needs CORS on
