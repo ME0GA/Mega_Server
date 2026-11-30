@@ -3,6 +3,7 @@ const http = require('http');
 const { Server } = require('socket.io');
 const multer = require('multer');
 const createTileMatchOnline = require('./tileMatchOnline');
+const createChessOnline = require('./chessOnline');
 const { attachPush } = require('./push');
 const { attachIdentity, uidOf, getAdmin } = require('./identity');
 const { startUnoRoomSweep, sweepStatus } = require('./unoRoomSweep');
@@ -323,6 +324,7 @@ function endGame(roomCode) {
   room.currentQuestionIndex = 0;
 }
 
+const chessOnline = createChessOnline(io);
 const tileMatchOnline = createTileMatchOnline(io, {
   // Tile Match can be launched from a voice room or from a plain game room
   // (createRoom/startGame): both can ask for a rematch lobby.
@@ -342,6 +344,7 @@ const tileMatchOnline = createTileMatchOnline(io, {
 io.on('connection', (socket) => {
   console.log('⚡ Player connected:', socket.id);
   tileMatchOnline.attach(socket);
+  chessOnline.attach(socket);
 
   // --- 0. إنشاء وإرسال Player ID فريد للعميل عند الاتصال ---
   const playerId = generatePlayerId();
@@ -645,6 +648,9 @@ io.on('connection', (socket) => {
           }))
         };
       }
+      if (room.gameType === 'Chess' && !chessOnline.start(roomCode, room.members)) {
+        return socket.emit('error', 'Chess needs exactly two players');
+      }
       if (room.gameType === 'Tile Match') {
         tileMatchOnline.start(roomCode, room.members);
       }
@@ -793,6 +799,7 @@ io.on('connection', (socket) => {
   // 4. خروج اللاعب
   socket.on('leaveRoom', (data = {}) => {
     const { roomCode } = data;
+    chessOnline.leave(roomCode, socket);
     const room = rooms[roomCode];
     if (room) {
       socket.leave(roomCode);
@@ -826,6 +833,12 @@ io.on('connection', (socket) => {
     const allReady = room.players.every(p => p.isHost || p.isReady);
     if (!allReady) {
       return socket.emit('error', 'يجب أن يكون جميع اللاعبين جاهزين (Ready) لبدء اللعبة!');
+    }
+
+    if (room.gameType === 'Chess') {
+      if (!chessOnline.start(roomCode, room.players)) return socket.emit('error', 'Chess needs exactly two players');
+      room.status = 'playing';
+      return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
     }
 
     if (room.gameType === 'Tile Match') {
@@ -882,6 +895,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
+    chessOnline.disconnect(socket);
     if (socket.playerId) usedPlayerIds.delete(socket.playerId);
     removeVoiceMember(socket, socket.voiceRoomCode);
     for (const code in rooms) {
@@ -959,7 +973,6 @@ server.listen(PORT, '0.0.0.0', () => {
 
 // للاختبارات: بتفتح السيرفر على بورت عشوائي وتقرا العنوان من هنا.
 module.exports = { app, server, io };
-
 
 
 
