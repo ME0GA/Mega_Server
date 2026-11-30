@@ -2,6 +2,7 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const multer = require('multer');
+const createTileMatchOnline = require('./tileMatchOnline');
 
 const app = express();
 const server = http.createServer(app);
@@ -182,8 +183,11 @@ function endGame(roomCode) {
   room.currentQuestionIndex = 0;
 }
 
+const tileMatchOnline = createTileMatchOnline(io);
+
 io.on('connection', (socket) => {
   console.log('⚡ Player connected:', socket.id);
+  tileMatchOnline.attach(socket);
 
   // --- 0. إنشاء وإرسال Player ID فريد للعميل عند الاتصال ---
   const playerId = generatePlayerId();
@@ -204,6 +208,7 @@ io.on('connection', (socket) => {
       host: socket.id,
       members: [{
         id: socket.id,
+        uid: String(data.uid || '').trim(),
         playerId: socket.playerId,
         name: String(data.playerName || 'Guest').trim().slice(0, 30),
         isHost: true,
@@ -227,12 +232,39 @@ io.on('connection', (socket) => {
     if (room.password !== String(data.password || '')) {
       return socket.emit('voiceRoomError', 'كلمة مرور الغرفة غير صحيحة');
     }
+    const uid = String(data.uid || '').trim();
+    // A reload or a dropped connection comes back with the same uid: take the
+    // old seat over (host included) instead of seating the player twice.
+    const existing = uid
+      ? room.members.find((item) => item.uid === uid)
+      : null;
+    if (existing) {
+      const wasHost = existing.isHost || room.host === existing.id;
+      existing.id = socket.id;
+      existing.playerId = socket.playerId;
+      existing.name = String(data.playerName || existing.name || 'Guest')
+        .trim()
+        .slice(0, 30);
+      existing.isSpeaking = false;
+      if (wasHost) room.host = socket.id;
+      if (room.rejoinTimer) {
+        clearTimeout(room.rejoinTimer);
+        room.rejoinTimer = null;
+      }
+      socket.join(roomCode);
+      socket.voiceRoomCode = roomCode;
+      socket.emit('voiceRoomJoined', voiceRoomSnapshot(room));
+      socket.to(roomCode).emit('voiceRoomMemberJoined', existing);
+      emitVoiceRoomState(roomCode);
+      return;
+    }
     if (room.members.length >= room.maxMembers) {
       return socket.emit('voiceRoomError', 'الغرفة الصوتية مكتملة');
     }
 
     const member = {
       id: socket.id,
+      uid,
       playerId: socket.playerId,
       name: String(data.playerName || 'Guest').trim().slice(0, 30),
       isHost: false,
@@ -333,6 +365,7 @@ io.on('connection', (socket) => {
           questions: [...sampleQuestions],
           players: room.members.map(member => ({
             id: member.id,
+            uid: member.uid,
             playerId: member.playerId,
             name: member.name,
             isHost: member.isHost,
@@ -341,6 +374,9 @@ io.on('connection', (socket) => {
             hasAnswered: false
           }))
         };
+      }
+      if (room.gameType === 'Tile Match') {
+        tileMatchOnline.start(roomCode, room.members);
       }
       io.to(roomCode).emit('voiceRoomGameStarted', {
         roomCode,
@@ -516,6 +552,12 @@ io.on('connection', (socket) => {
       return socket.emit('error', 'يجب أن يكون جميع اللاعبين جاهزين (Ready) لبدء اللعبة!');
     }
 
+    if (room.gameType === 'Tile Match') {
+      room.status = 'playing';
+      tileMatchOnline.start(roomCode, room.players);
+      return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
+    }
+
     room.status = 'playing';
     room.currentQuestionIndex = 0;
     room.questions = [...sampleQuestions];
@@ -594,7 +636,13 @@ function removeVoiceMember(socket, roomCode) {
   socket.voiceRoomCode = null;
 
   if (room.members.length === 0) {
-    delete voiceRooms[roomCode];
+    // A reload drops the socket before the new one joins: keep the room for a
+    // minute so the player can come back to it.
+    if (room.rejoinTimer) clearTimeout(room.rejoinTimer);
+    room.rejoinTimer = setTimeout(() => {
+      const still = voiceRooms[roomCode];
+      if (still && still.members.length === 0) delete voiceRooms[roomCode];
+    }, 60000);
     return;
   }
 

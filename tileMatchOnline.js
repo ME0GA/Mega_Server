@@ -1,0 +1,501 @@
+// Tile Match online: a pre-game lobby (up to 4 players, invites) plus the
+// race itself (one big level, same seed for all).
+// Self-contained: server.js calls attach() on every socket, openLobby() when
+// the room owner picks Tile Match, and addMember/removeMember as people enter
+// or leave the voice room.
+
+const MAX_PLAYERS = 8;
+const MIN_PLAYERS = 2;
+const DEFAULT_PLAYERS = 4;
+const RACE_SECONDS = 900;        // length of the big level
+const GO_DELAY_MS = 3000;        // countdown shown on the clients
+const READY_TIMEOUT_MS = 120000; // start anyway if someone stays in the tutorial
+const END_GRACE_MS = 8000;       // after the clock, wait a bit for last results
+const MAX_SNAP_BYTES = 40000;
+
+module.exports = function createTileMatchOnline(io, deps = {}) {
+  const getVoiceRoom = deps && typeof deps.getVoiceRoom === 'function'
+    ? deps.getVoiceRoom
+    : () => null;
+  const races = new Map();    // roomCode -> race
+  const lobbies = new Map();  // roomCode -> lobby
+
+  // ---------------------------------------------------------------- helpers
+
+  function publicPlayers(race) {
+    return race.players.map(p => ({ id: p.id, name: p.name, state: p.state }));
+  }
+
+  function findPlayer(race, socketId) {
+    return race.players.find(p => p.id === socketId) || null;
+  }
+
+  function isWatcherAllowed(race, socketId) {
+    const p = findPlayer(race, socketId);
+    return !p || p.state !== 'playing';
+  }
+
+  function cleanName(name) {
+    return String(name || 'Player').trim().slice(0, 30) || 'Player';
+  }
+
+  /** The player count the leader picked for a game: 2 to 8. */
+  function clampPlayers(value) {
+    const n = Math.floor(Number(value));
+    if (!Number.isFinite(n) || n <= 0) return DEFAULT_PLAYERS;
+    return Math.min(MAX_PLAYERS, Math.max(MIN_PLAYERS, n));
+  }
+
+  // ----------------------------------------------------------------- lobby
+
+  function lobbyView(lobby) {
+    return {
+      roomCode: lobby.roomCode,
+      status: lobby.status, // lobby -> started
+      // The client only offers a rematch button when the server says it can
+      // put the room back in its lobby.
+      canRematch: true,
+      hostId: lobby.hostId,
+      maxPlayers: lobby.maxPlayers,
+      players: lobby.players.map(p => ({
+        id: p.id,
+        name: p.name,
+        ready: p.ready === true,
+        isHost: p.id === lobby.hostId
+      }))
+    };
+  }
+
+  function broadcastLobby(lobby) {
+    io.to(lobby.roomCode).emit('tileMatchLobby', lobbyView(lobby));
+  }
+
+  function openLobby(roomCode, members, hostId, maxPlayers) {
+    const seats = clampPlayers(maxPlayers);
+    const list = (members || []).slice(0, seats).map(m => ({
+      id: m.id,
+      playerId: m.playerId,
+      name: cleanName(m.name),
+      ready: m.id === hostId
+    }));
+    const lobby = {
+      roomCode,
+      hostId: hostId || (list[0] && list[0].id) || '',
+      status: 'lobby',
+      maxPlayers: seats,
+      players: list
+    };
+    lobbies.set(roomCode, lobby);
+    broadcastLobby(lobby);
+    return lobby;
+  }
+
+  function addMember(roomCode, member) {
+    const lobby = lobbies.get(roomCode);
+    if (!lobby || !member || !member.id) return null;
+    if (lobby.players.some(p => p.id === member.id)) return lobby;
+    if (lobby.players.length >= lobby.maxPlayers) return lobby;
+    lobby.players.push({
+      id: member.id,
+      playerId: member.playerId,
+      name: cleanName(member.name),
+      ready: lobby.status !== 'lobby'
+    });
+    broadcastLobby(lobby);
+    return lobby;
+  }
+
+  function removeMember(roomCode, memberId) {
+    const lobby = lobbies.get(roomCode);
+    if (!lobby) return null;
+    const before = lobby.players.length;
+    lobby.players = lobby.players.filter(p => p.id !== memberId);
+    if (lobby.players.length === before) return lobby;
+    if (lobby.players.length === 0) {
+      lobbies.delete(roomCode);
+      return null;
+    }
+    if (lobby.hostId === memberId) {
+      lobby.hostId = lobby.players[0].id;
+      lobby.players[0].ready = true;
+    }
+    broadcastLobby(lobby);
+    return lobby;
+  }
+
+  /** Leadership moved in the voice room: the lobby's owner moves with it, so
+   *  the same person controls the room and the game. */
+  function setLobbyHost(roomCode, hostId) {
+    const lobby = lobbies.get(roomCode);
+    if (!lobby || !hostId || lobby.hostId === hostId) return lobby || null;
+    if (!lobby.players.some(p => p.id === hostId)) return lobby;
+    lobby.hostId = hostId;
+    lobby.players.forEach(p => { if (p.id === hostId) p.ready = true; });
+    broadcastLobby(lobby);
+    return lobby;
+  }
+
+  function setLobbyReady(roomCode, memberId, ready) {
+    const lobby = lobbies.get(roomCode);
+    if (!lobby || lobby.status !== 'lobby') return;
+    const player = lobby.players.find(p => p.id === memberId);
+    if (!player) return;
+    player.ready = ready === true || memberId === lobby.hostId;
+    broadcastLobby(lobby);
+  }
+
+  function startLobby(roomCode, requesterId) {
+    const lobby = lobbies.get(roomCode);
+    if (!lobby) return { error: 'no lobby' };
+    if (lobby.status !== 'lobby') return { error: 'already started' };
+    if (lobby.hostId !== requesterId) return { error: 'only host' };
+    if (lobby.players.length === 0) return { error: 'no players' };
+    lobby.status = 'started';
+    const race = start(roomCode, lobby.players, lobby.maxPlayers);
+    io.to(roomCode).emit('tileMatchStart', {
+      roomCode,
+      seed: race.seed,
+      durationSec: RACE_SECONDS,
+      players: race.players.map(p => ({ id: p.id, name: p.name }))
+    });
+    broadcastLobby(lobby);
+    go(race);
+    return { ok: true };
+  }
+
+  function closeLobby(roomCode) {
+    lobbies.delete(roomCode);
+  }
+
+  /** Rematch: back to the pre-game lobby, never straight into another race.
+   *  Anyone still in the room can ask for it; the host presses Start after. */
+  function resetLobby(roomCode, requesterId) {
+    const lobby = lobbies.get(roomCode);
+    if (!lobby) return { error: 'no lobby' };
+    if (!lobby.players.some(p => p.id === requesterId)) return { error: 'not in lobby' };
+    clearRace(roomCode);
+    lobby.status = 'lobby';
+    lobby.players.forEach(p => { p.ready = p.id === lobby.hostId; });
+    broadcastLobby(lobby);
+    return { ok: true };
+  }
+
+  function hasLobby(roomCode) {
+    return lobbies.has(roomCode);
+  }
+
+  // ------------------------------------------------------------------ race
+
+  function start(roomCode, members, maxPlayers) {
+    const seats = clampPlayers(maxPlayers);
+    const old = races.get(roomCode);
+    if (old) clearRace(roomCode);
+    const list = (members || []).map(m => ({
+      id: m.id,
+      playerId: m.playerId,
+      name: cleanName(m.name)
+    }));
+    const race = {
+      roomCode,
+      seed: Math.floor(Math.random() * 2147483646) + 1,
+      status: 'waiting', // waiting -> racing -> done
+      players: list.slice(0, seats).map(m => ({
+        ...m, ready: false, progress: 0, state: 'playing', rank: 0, finishOrder: 0, snap: null
+      })),
+      extraIds: new Set(list.slice(seats).map(m => m.id)),
+      watchers: new Map(), // watcher socket id -> target id
+      winners: 0,
+      startAt: 0,
+      timers: []
+    };
+    race.timers.push(setTimeout(() => go(race), READY_TIMEOUT_MS));
+    races.set(roomCode, race);
+    return race;
+  }
+
+  function clearRace(roomCode) {
+    const race = races.get(roomCode);
+    if (!race) return;
+    race.timers.forEach(t => clearTimeout(t));
+    races.delete(roomCode);
+  }
+
+  function go(race) {
+    if (race.status !== 'waiting') return;
+    race.status = 'racing';
+    race.startAt = Date.now() + GO_DELAY_MS;
+    io.to(race.roomCode).emit('tileMatchGo', {
+      roomCode: race.roomCode,
+      seed: race.seed,
+      durationSec: RACE_SECONDS,
+      goInMs: GO_DELAY_MS
+    });
+    race.timers.push(setTimeout(() => {
+      // Clock ran out: everyone still playing is out of time.
+      race.players.forEach(p => {
+        if (p.state === 'playing') markDone(race, p, 'lost');
+      });
+      checkEnd(race);
+    }, GO_DELAY_MS + RACE_SECONDS * 1000 + END_GRACE_MS));
+  }
+
+  function markDone(race, player, state) {
+    if (player.state !== 'playing') return;
+    player.state = state;
+    if (state === 'won') {
+      race.winners += 1;
+      player.rank = race.winners;
+      player.progress = 1;
+      if (race.winners === 1) {
+        io.to(race.roomCode).emit('tileMatchWinner', { id: player.id, name: player.name });
+      }
+    }
+    io.to(race.roomCode).emit('tileMatchPlayerDone', {
+      id: player.id, name: player.name, state, rank: player.rank, progress: player.progress
+    });
+  }
+
+  function ranking(race) {
+    const winners = race.players.filter(p => p.state === 'won').sort((a, b) => a.rank - b.rank);
+    const rest = race.players.filter(p => p.state !== 'won').sort((a, b) => b.progress - a.progress);
+    return [...winners, ...rest].map((p, i) => ({
+      id: p.id, name: p.name, rank: i + 1, progress: p.progress, state: p.state
+    }));
+  }
+
+  function checkEnd(race) {
+    if (race.status === 'done') return;
+    if (race.status === 'racing' && race.players.every(p => p.state !== 'playing')) {
+      race.status = 'done';
+      io.to(race.roomCode).emit('tileMatchResult', {
+        roomCode: race.roomCode,
+        ranks: ranking(race),
+        canRematch: true
+      });
+      race.timers.push(setTimeout(() => clearRace(race.roomCode), 60000));
+    } else if (race.players.every(p => p.state === 'left')) {
+      clearRace(race.roomCode);
+    }
+  }
+
+  function leave(socket, roomCode) {
+    removeMember(roomCode, socket.id);
+    const race = races.get(roomCode);
+    if (!race) return;
+    race.watchers.delete(socket.id);
+    race.extraIds.delete(socket.id);
+    const p = findPlayer(race, socket.id);
+    if (!p) return;
+    if (race.status === 'waiting') {
+      race.players = race.players.filter(x => x !== p);
+      io.to(race.roomCode).emit('tileMatchPlayerDone', { id: p.id, name: p.name, state: 'left', rank: 0, progress: p.progress });
+      if (race.players.length === 0) return clearRace(roomCode);
+      if (race.players.every(x => x.ready)) go(race);
+      return;
+    }
+    if (p.state === 'playing') {
+      markDone(race, p, 'left');
+    }
+    checkEnd(race);
+  }
+
+  // --------------------------------------------------------------- sockets
+
+  function attach(socket) {
+    const raceOf = (data) => races.get(String((data && data.roomCode) || '').trim());
+    const lobbyOf = (data) => lobbies.get(String((data && data.roomCode) || '').trim());
+
+    socket.on('tileMatchJoin', (data = {}) => {
+      const race = raceOf(data);
+      if (!race) return socket.emit('tileMatchError', { message: 'no race' });
+      const me = findPlayer(race, socket.id);
+      const role = me ? 'player' : 'spectator';
+      if (!me && !race.extraIds.has(socket.id)) {
+        // Not a member of the launched room: only room members may join.
+        return socket.emit('tileMatchError', { message: 'not in room' });
+      }
+      socket.emit('tileMatchInit', {
+        roomCode: race.roomCode,
+        seed: race.seed,
+        durationSec: RACE_SECONDS,
+        status: race.status,
+        role,
+        me: socket.id,
+        players: publicPlayers(race),
+        remainingSec: race.status === 'racing'
+          ? Math.max(0, Math.round((race.startAt + RACE_SECONDS * 1000 - Date.now()) / 1000))
+          : RACE_SECONDS
+      });
+      if (race.status === 'racing') {
+        socket.emit('tileMatchGo', {
+          roomCode: race.roomCode, seed: race.seed, durationSec: RACE_SECONDS,
+          goInMs: Math.max(0, race.startAt - Date.now()), late: true
+        });
+      }
+    });
+
+    socket.on('tileMatchReady', (data = {}) => {
+      const race = raceOf(data);
+      if (!race || race.status !== 'waiting') return;
+      const me = findPlayer(race, socket.id);
+      if (!me) return;
+      me.ready = true;
+      io.to(race.roomCode).emit('tileMatchReadyCount', {
+        ready: race.players.filter(p => p.ready).length,
+        total: race.players.length
+      });
+      if (race.players.every(p => p.ready)) go(race);
+    });
+
+    // ---- lobby events
+    socket.on('tileMatchLobbyJoin', (data = {}) => {
+      const lobby = lobbyOf(data);
+      if (!lobby) return socket.emit('tileMatchError', { message: 'no lobby' });
+      socket.emit('tileMatchLobby', lobbyView(lobby));
+      if (lobby.status === 'started') {
+        const race = raceOf(data);
+        socket.emit('tileMatchStart', {
+          roomCode: lobby.roomCode,
+          seed: race ? race.seed : 0,
+          durationSec: RACE_SECONDS,
+          players: race ? race.players.map(p => ({ id: p.id, name: p.name })) : [],
+          late: true
+        });
+      }
+    });
+
+    socket.on('tileMatchLobbyReady', (data = {}) => {
+      const lobby = lobbyOf(data);
+      if (!lobby) return;
+      setLobbyReady(lobby.roomCode, socket.id, data.ready !== false);
+    });
+
+    socket.on('tileMatchLobbyStart', (data = {}) => {
+      const code = String((data && data.roomCode) || '').trim();
+      let lobby = lobbies.get(code);
+      if (!lobby) {
+        // The lobby can vanish (server restart, or everyone briefly
+        // disconnecting) while the voice room lives on: reopen it on the fly
+        // so the leader's start button never dies without a word.
+        const room = getVoiceRoom(code);
+        if (room && room.host === socket.id && room.gameType === 'Tile Match') {
+          lobby = openLobby(code, room.members, room.host, room.gamePlayers);
+        }
+      }
+      if (!lobby) return socket.emit('tileMatchError', { message: 'no lobby' });
+      let result = startLobby(lobby.roomCode, socket.id);
+      if (result.error === 'only host') {
+        // Lobby leadership can lag the voice room's after a reconnect
+        // (socket ids change): when the room says this player leads, sync.
+        const room = getVoiceRoom(lobby.roomCode);
+        if (room && room.host === socket.id) {
+          setLobbyHost(lobby.roomCode, socket.id);
+          result = startLobby(lobby.roomCode, socket.id);
+        }
+      }
+      if (result.error) socket.emit('tileMatchError', { message: result.error });
+    });
+
+    socket.on('tileMatchEmote', (data = {}) => {
+      const code = String((data && data.roomCode) || '').trim();
+      if (!code) return;
+      const emoji = String((data && data.emoji) || '').slice(0, 8);
+      if (!emoji) return;
+      const lobby = lobbies.get(code);
+      const me = lobby && lobby.players.find(p => p.id === socket.id);
+      io.to(code).emit('tileMatchEmote', {
+        id: socket.id,
+        name: me ? me.name : '',
+        emoji
+      });
+    });
+
+    socket.on('tileMatchLobbyReset', (data = {}) => {
+      const lobby = lobbyOf(data);
+      if (!lobby) return socket.emit('tileMatchError', { message: 'no lobby' });
+      const result = resetLobby(lobby.roomCode, socket.id);
+      if (result.error) socket.emit('tileMatchError', { message: result.error });
+    });
+
+    socket.on('tileMatchLobbyLeave', (data = {}) => {
+      const lobby = lobbyOf(data);
+      if (lobby) removeMember(lobby.roomCode, socket.id);
+    });
+
+    socket.on('tileMatchState', (data = {}) => {
+      const race = raceOf(data);
+      if (!race || race.status !== 'racing') return;
+      const me = findPlayer(race, socket.id);
+      if (!me || me.state !== 'playing') return;
+      const cleared = Number(data.cleared);
+      const total = Number(data.total);
+      if (!(total > 0) || !(cleared >= 0)) return;
+      me.progress = Math.min(1, cleared / total);
+      let snap = null;
+      if (data.snap && typeof data.snap === 'object') {
+        try {
+          if (JSON.stringify(data.snap).length <= MAX_SNAP_BYTES) snap = data.snap;
+        } catch (_) { /* ignore */ }
+      }
+      if (snap) me.snap = snap;
+      io.to(race.roomCode).emit('tileMatchProgress', { id: me.id, progress: me.progress });
+      if (snap) {
+        race.watchers.forEach((target, watcherId) => {
+          if (target === me.id) io.to(watcherId).emit('tileMatchSnap', { id: me.id, snap });
+        });
+      }
+    });
+
+    socket.on('tileMatchFinished', (data = {}) => {
+      const race = raceOf(data);
+      if (!race || race.status !== 'racing') return;
+      const me = findPlayer(race, socket.id);
+      if (!me || me.state !== 'playing') return;
+      if (data.won === true) {
+        // A win needs the declared progress to be complete.
+        if (!(Number(data.cleared) >= Number(data.total)) || !(Number(data.total) > 0)) return;
+        markDone(race, me, 'won');
+      } else {
+        markDone(race, me, 'lost');
+      }
+      checkEnd(race);
+    });
+
+    socket.on('tileMatchWatch', (data = {}) => {
+      const race = raceOf(data);
+      if (!race) return;
+      if (!isWatcherAllowed(race, socket.id)) return socket.emit('tileMatchError', { message: 'finish first' });
+      const target = findPlayer(race, String(data.targetId || ''));
+      if (!target) return;
+      race.watchers.set(socket.id, target.id);
+      socket.emit('tileMatchSnap', { id: target.id, snap: target.snap, progress: target.progress });
+    });
+
+    socket.on('tileMatchLeave', (data = {}) => leave(socket, String((data && data.roomCode) || '').trim()));
+    socket.on('leaveVoiceRoom', (data = {}) => leave(socket, String((data && data.roomCode) || '').trim()));
+    socket.on('disconnect', () => {
+      for (const code of Array.from(races.keys())) leave(socket, code);
+      for (const code of Array.from(lobbies.keys())) removeMember(code, socket.id);
+    });
+  }
+
+  return {
+    attach,
+    start,
+    openLobby,
+    closeLobby,
+    addMember,
+    removeMember,
+    setLobbyHost,
+    startLobby,
+    resetLobby,
+    hasLobby,
+    clampPlayers,
+    _races: races,
+    _lobbies: lobbies,
+    RACE_SECONDS,
+    MAX_PLAYERS,
+    MIN_PLAYERS,
+    DEFAULT_PLAYERS
+  };
+};
