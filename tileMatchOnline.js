@@ -52,6 +52,9 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     return {
       roomCode: lobby.roomCode,
       status: lobby.status, // lobby -> started
+      // The client only offers a rematch button when the server says it can
+      // put the room back in its lobby.
+      canRematch: true,
       hostId: lobby.hostId,
       maxPlayers: lobby.maxPlayers,
       players: lobby.players.map(p => ({
@@ -164,6 +167,19 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     lobbies.delete(roomCode);
   }
 
+  /** Rematch: back to the pre-game lobby, never straight into another race.
+   *  Anyone still in the room can ask for it; the host presses Start after. */
+  function resetLobby(roomCode, requesterId) {
+    const lobby = lobbies.get(roomCode);
+    if (!lobby) return { error: 'no lobby' };
+    if (!lobby.players.some(p => p.id === requesterId)) return { error: 'not in lobby' };
+    clearRace(roomCode);
+    lobby.status = 'lobby';
+    lobby.players.forEach(p => { p.ready = p.id === lobby.hostId; });
+    broadcastLobby(lobby);
+    return { ok: true };
+  }
+
   function hasLobby(roomCode) {
     return lobbies.has(roomCode);
   }
@@ -251,7 +267,11 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     if (race.status === 'done') return;
     if (race.status === 'racing' && race.players.every(p => p.state !== 'playing')) {
       race.status = 'done';
-      io.to(race.roomCode).emit('tileMatchResult', { roomCode: race.roomCode, ranks: ranking(race) });
+      io.to(race.roomCode).emit('tileMatchResult', {
+        roomCode: race.roomCode,
+        ranks: ranking(race),
+        canRematch: true
+      });
       race.timers.push(setTimeout(() => clearRace(race.roomCode), 60000));
     } else if (race.players.every(p => p.state === 'left')) {
       clearRace(race.roomCode);
@@ -376,6 +396,13 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       if (result.error) socket.emit('tileMatchError', { message: result.error });
     });
 
+    socket.on('tileMatchLobbyReset', (data = {}) => {
+      const lobby = lobbyOf(data);
+      if (!lobby) return socket.emit('tileMatchError', { message: 'no lobby' });
+      const result = resetLobby(lobby.roomCode, socket.id);
+      if (result.error) socket.emit('tileMatchError', { message: result.error });
+    });
+
     socket.on('tileMatchLobbyLeave', (data = {}) => {
       const lobby = lobbyOf(data);
       if (lobby) removeMember(lobby.roomCode, socket.id);
@@ -447,6 +474,7 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     removeMember,
     setLobbyHost,
     startLobby,
+    resetLobby,
     hasLobby,
     clampPlayers,
     _races: races,
