@@ -17,8 +17,14 @@ const { getAdmin } = require('./identity');
 const ALLOWED_KINDS = ['message', 'friend_request', 'room_invite'];
 const ALLOWED_LANGS = ['ar', 'en'];
 
+// أي حروف تحكم/أسطر جديدة/حروف اتجاه مخفية بتتشال، عشان محدش يقدر يزوّد سطر
+// مزيف جوه الإشعار أو يقلب اتجاه النص.
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+
 function clean(value, max) {
-  return String(value === undefined || value === null ? '' : value).trim().slice(0, max);
+  const raw = String(value === undefined || value === null ? '' : value);
+  const flat = raw.replace(CONTROL_CHARS, ' ').replace(/\s+/g, ' ').trim();
+  return flat.slice(0, max);
 }
 
 // النصوص ثابتة على السيرفر؛ العميل بيختار اللغة بس.
@@ -107,15 +113,25 @@ async function authorizePush({ callerUid, body, store }) {
 const RATE_WINDOW_MS = 60 * 60 * 1000;
 const RATE_MAX_TOTAL = 30;
 const RATE_MAX_FRIEND_REQUEST = 5;
+// حد لكل مستقبل على حدة، عشان محدش يغرق شخص واحد بالحد الكلي كله.
+const RATE_MAX_PER_TARGET = 10;
 const rateHits = new Map();
 
-function rateAllowed(uid, kind) {
+function rateAllowed(uid, kind, targetUid) {
   const now = Date.now();
   const key = String(uid);
   const hits = (rateHits.get(key) || []).filter((hit) => now - hit.at < RATE_WINDOW_MS);
   const friendHits = hits.filter((hit) => hit.kind === 'friend_request');
   if (hits.length >= RATE_MAX_TOTAL) return false;
   if (kind === 'friend_request' && friendHits.length >= RATE_MAX_FRIEND_REQUEST) return false;
+  const target = String(targetUid || '');
+  if (target) {
+    const targetKey = key + '->' + target;
+    const targetHits = (rateHits.get(targetKey) || []).filter((hit) => now - hit.at < RATE_WINDOW_MS);
+    if (targetHits.length >= RATE_MAX_PER_TARGET) return false;
+    targetHits.push({ at: now, kind });
+    rateHits.set(targetKey, targetHits);
+  }
   hits.push({ at: now, kind });
   rateHits.set(key, hits);
   return true;
@@ -195,7 +211,7 @@ function attachPush(app) {
     if (!decision.ok) {
       return res.status(decision.status || 403).json({ error: decision.error || 'not allowed' });
     }
-    if (!rateAllowed(caller.uid, decision.kind)) {
+    if (!rateAllowed(caller.uid, decision.kind, decision.toUid)) {
       return res.status(429).json({ error: 'too many notifications, try later' });
     }
 
