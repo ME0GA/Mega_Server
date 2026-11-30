@@ -109,6 +109,10 @@ function usernameLookupAllowed(ip) {
 }
 
 app.get('/username-available', async (req, res) => {
+  // The app is served from kivoo-kivoo.web.app, so the browser needs CORS on
+  // this one public endpoint or the sign-up check silently fails.
+  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Cache-Control', 'no-store');
   if (!usernameLookupAllowed(req.ip)) {
     return res.status(429).json({ error: 'rate_limited' });
   }
