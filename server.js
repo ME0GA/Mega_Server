@@ -695,9 +695,12 @@ io.on('connection', (socket) => {
 
     console.log(`🚀 Game Started in Room: ${roomCode}`);
 
+    // 4.5s: the client shows a 3s countdown before the quiz screen mounts, so a
+    // 2s delay dropped the first question (players saw "Waiting for the first
+    // question" until the 30s timer pushed question 2).
     setTimeout(() => {
       startQuestionTimer(roomCode);
-    }, 2000);
+    }, 4500);
   });
 
   // 6. استقبال إجابات اللاعبين وحساب النتائج فوراً
