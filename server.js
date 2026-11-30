@@ -2,7 +2,6 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const multer = require('multer');
-const createTileMatchOnline = require('./tileMatchOnline');
 
 const app = express();
 const server = http.createServer(app);
@@ -70,9 +69,6 @@ function voiceRoomSnapshot(room) {
     roomName: room.roomName,
     roomType: room.roomType,
     gameType: room.gameType,
-    // A Tile Match lobby is open: anyone entering the room goes straight in.
-    gameOpen: tileMatchOnline.hasLobby(room.roomCode),
-    gamePlayers: room.gamePlayers || 0,
     maxMembers: room.maxMembers,
     isPublic: room.isPublic,
     music: room.music || null,
@@ -186,13 +182,8 @@ function endGame(roomCode) {
   room.currentQuestionIndex = 0;
 }
 
-const tileMatchOnline = createTileMatchOnline(io, {
-  getVoiceRoom: (code) => voiceRooms[code] || null
-});
-
 io.on('connection', (socket) => {
   console.log('⚡ Player connected:', socket.id);
-  tileMatchOnline.attach(socket);
 
   // --- 0. إنشاء وإرسال Player ID فريد للعميل عند الاتصال ---
   const playerId = generatePlayerId();
@@ -208,13 +199,12 @@ io.on('connection', (socket) => {
       gameType: String(data.gameType || 'Quiz Game'),
       password: String(data.password || ''),
       maxMembers: Math.min(Math.max(Number(data.maxMembers) || 2, 2), 10),
-      // How many players the room's game takes (2 to 8), picked by the leader.
-      gamePlayers: tileMatchOnline.clampPlayers(data.gamePlayers),
       isPublic: data.isPublic !== false,
       music: null,
       host: socket.id,
       members: [{
         id: socket.id,
+        uid: String(data.uid || '').trim(),
         playerId: socket.playerId,
         name: String(data.playerName || 'Guest').trim().slice(0, 30),
         isHost: true,
@@ -238,12 +228,39 @@ io.on('connection', (socket) => {
     if (room.password !== String(data.password || '')) {
       return socket.emit('voiceRoomError', 'كلمة مرور الغرفة غير صحيحة');
     }
+    const uid = String(data.uid || '').trim();
+    // A reload or a dropped connection comes back with the same uid: take the
+    // old seat over (host included) instead of seating the player twice.
+    const existing = uid
+      ? room.members.find((item) => item.uid === uid)
+      : null;
+    if (existing) {
+      const wasHost = existing.isHost || room.host === existing.id;
+      existing.id = socket.id;
+      existing.playerId = socket.playerId;
+      existing.name = String(data.playerName || existing.name || 'Guest')
+        .trim()
+        .slice(0, 30);
+      existing.isSpeaking = false;
+      if (wasHost) room.host = socket.id;
+      if (room.rejoinTimer) {
+        clearTimeout(room.rejoinTimer);
+        room.rejoinTimer = null;
+      }
+      socket.join(roomCode);
+      socket.voiceRoomCode = roomCode;
+      socket.emit('voiceRoomJoined', voiceRoomSnapshot(room));
+      socket.to(roomCode).emit('voiceRoomMemberJoined', existing);
+      emitVoiceRoomState(roomCode);
+      return;
+    }
     if (room.members.length >= room.maxMembers) {
       return socket.emit('voiceRoomError', 'الغرفة الصوتية مكتملة');
     }
 
     const member = {
       id: socket.id,
+      uid,
       playerId: socket.playerId,
       name: String(data.playerName || 'Guest').trim().slice(0, 30),
       isHost: false,
@@ -256,14 +273,6 @@ io.on('connection', (socket) => {
     socket.emit('voiceRoomJoined', voiceRoomSnapshot(room));
     socket.to(roomCode).emit('voiceRoomMemberJoined', member);
     emitVoiceRoomState(roomCode);
-
-    // Someone walked into a room that is already waiting in a Tile Match
-    // lobby (for example a friend who just accepted an invite): pull them
-    // into the lobby and tell their client to open it.
-    const lobby = tileMatchOnline.addMember(roomCode, member);
-    if (lobby) {
-      socket.emit('voiceRoomGameStarted', { roomCode, gameType: 'Tile Match' });
-    }
   });
 
   socket.on('voiceRoomAction', (data = {}) => {
@@ -287,47 +296,6 @@ io.on('connection', (socket) => {
       if (!nextHost) return;
       room.members.forEach(item => { item.isHost = item.id === nextHost.id; });
       room.host = nextHost.id;
-      // Leadership carries into an open game lobby too: the new leader is the
-      // one who starts the race.
-      tileMatchOnline.setLobbyHost(roomCode, room.host);
-      emitVoiceRoomState(roomCode);
-      return;
-    }
-
-    if (action === 'kickMember') {
-      if (room.host !== socket.id) {
-        return socket.emit('voiceRoomError', 'المالك فقط يستطيع طرد الأعضاء');
-      }
-      const kickedId = String(data.memberId || '');
-      const kicked = room.members.find(item => item.id === kickedId);
-      if (!kicked || kickedId === room.host) return;
-      const kickedSocket = io.sockets.sockets.get(kickedId);
-      if (kickedSocket) {
-        kickedSocket.emit('voiceRoomKicked', {
-          roomCode,
-          roomName: room.roomName
-        });
-        removeVoiceMember(kickedSocket, roomCode);
-      } else {
-        room.members = room.members.filter(item => item.id !== kickedId);
-        tileMatchOnline.removeMember(roomCode, kickedId);
-        emitVoiceRoomState(roomCode);
-      }
-      return;
-    }
-
-    if (action === 'setMemberMuted') {
-      if (room.host !== socket.id) {
-        return socket.emit('voiceRoomError', 'المالك فقط يستطيع كتم الأعضاء');
-      }
-      const mutedMember = room.members.find(
-        item => item.id === String(data.memberId || '')
-      );
-      if (!mutedMember) return;
-      mutedMember.isMuted = data.isMuted === true;
-      io.to(mutedMember.id).emit('voiceRoomForceMuted', {
-        isMuted: mutedMember.isMuted
-      });
       emitVoiceRoomState(roomCode);
       return;
     }
@@ -379,15 +347,11 @@ io.on('connection', (socket) => {
         return socket.emit('voiceRoomError', 'المالك فقط يستطيع بدء اللعبة');
       }
       room.gameType = String(data.gameType || room.gameType || 'Quiz Game');
-      const wantedPlayers = tileMatchOnline.clampPlayers(
-        data.maxPlayers || room.gamePlayers || room.maxMembers
-      );
-      room.gamePlayers = wantedPlayers;
       if (room.gameType === 'Quiz Game') {
         rooms[roomCode] = {
           host: room.host,
           gameType: room.gameType,
-          maxPlayers: wantedPlayers,
+          maxPlayers: room.maxMembers,
           allowChat: true,
           allowMic: true,
           isPublic: room.isPublic,
@@ -397,6 +361,7 @@ io.on('connection', (socket) => {
           questions: [...sampleQuestions],
           players: room.members.map(member => ({
             id: member.id,
+            uid: member.uid,
             playerId: member.playerId,
             name: member.name,
             isHost: member.isHost,
@@ -405,16 +370,6 @@ io.on('connection', (socket) => {
             hasAnswered: false
           }))
         };
-      }
-      if (room.gameType === 'Tile Match') {
-        // Tile Match opens a lobby first: players see who is in, invite
-        // friends, then the leader starts the race. The leader picks how many
-        // players the race takes (2 to 8).
-        if (room.maxMembers < wantedPlayers) {
-          room.maxMembers = Math.min(wantedPlayers, 10);
-        }
-        tileMatchOnline.openLobby(roomCode, room.members, room.host, wantedPlayers);
-        emitVoiceRoomState(roomCode);
       }
       io.to(roomCode).emit('voiceRoomGameStarted', {
         roomCode,
@@ -590,12 +545,6 @@ io.on('connection', (socket) => {
       return socket.emit('error', 'يجب أن يكون جميع اللاعبين جاهزين (Ready) لبدء اللعبة!');
     }
 
-    if (room.gameType === 'Tile Match') {
-      room.status = 'playing';
-      tileMatchOnline.start(roomCode, room.players);
-      return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
-    }
-
     room.status = 'playing';
     room.currentQuestionIndex = 0;
     room.questions = [...sampleQuestions];
@@ -670,12 +619,17 @@ function removeVoiceMember(socket, roomCode) {
   if (!room) return;
 
   room.members = room.members.filter(member => member.id !== socket.id);
-  tileMatchOnline.removeMember(roomCode, socket.id);
   socket.leave(roomCode);
   socket.voiceRoomCode = null;
 
   if (room.members.length === 0) {
-    delete voiceRooms[roomCode];
+    // A reload drops the socket before the new one joins: keep the room for a
+    // minute so the player can come back to it.
+    if (room.rejoinTimer) clearTimeout(room.rejoinTimer);
+    room.rejoinTimer = setTimeout(() => {
+      const still = voiceRooms[roomCode];
+      if (still && still.members.length === 0) delete voiceRooms[roomCode];
+    }, 60000);
     return;
   }
 
@@ -683,7 +637,6 @@ function removeVoiceMember(socket, roomCode) {
     const nextHost = room.members[Math.floor(Math.random() * room.members.length)];
     room.host = nextHost.id;
     room.members.forEach(member => { member.isHost = member.id === nextHost.id; });
-    tileMatchOnline.setLobbyHost(roomCode, room.host);
   }
   io.to(roomCode).emit('voiceRoomMemberLeft', socket.id);
   emitVoiceRoomState(roomCode);
