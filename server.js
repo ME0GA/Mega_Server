@@ -436,7 +436,15 @@ io.on('connection', (socket) => {
       isSpeaking: false
     };
     room.members.push(member);
-    if (room.seats) {
+    // A room whose host died before anyone else joined (or while it sat
+    // empty) keeps a dead socket as room.host: nothing promotes and every
+    // host-gated action is dead. The first new joiner takes the host role;
+    // the host sits on the stage, not on a seat.
+    if (!room.members.some((item) => item.isHost)) {
+      member.isHost = true;
+      room.host = socket.id;
+    }
+    if (room.seats && !member.isHost) {
       const free = room.seats.findIndex(
         (s, i) => s === null && !(room.lockedSeats && room.lockedSeats[i])
       );
