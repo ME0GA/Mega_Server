@@ -435,7 +435,18 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     });
 
     socket.on('tileMatchLobbyReset', (data = {}) => {
-      const lobby = lobbyOf(data);
+      const code = String((data && data.roomCode) || '').trim();
+      let lobby = lobbies.get(code);
+      if (!lobby) {
+        // A race can be launched straight from the voice room, so no lobby
+        // exists yet. Rebuild it from the room (members only) so the rematch
+        // lands everyone in a waiting lobby.
+        const room = getVoiceRoom(code);
+        if (room && room.gameType === 'Tile Match' &&
+            (room.members || []).some(m => m.id === socket.id)) {
+          lobby = openLobby(code, room.members, room.host, room.gamePlayers);
+        }
+      }
       if (!lobby) return socket.emit('tileMatchError', { message: 'no lobby' });
       const result = resetLobby(lobby.roomCode, socket.id);
       if (result.error) socket.emit('tileMatchError', { message: result.error });
