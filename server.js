@@ -3,6 +3,7 @@ const http = require('http');
 const { Server } = require('socket.io');
 const multer = require('multer');
 const createTileMatchOnline = require('./tileMatchOnline');
+const { attachPush } = require('./push');
 
 const app = express();
 const server = http.createServer(app);
@@ -29,6 +30,12 @@ function containsBannedWord(text) {
   if (!normalized) return false;
   return BANNED_WORDS.some((word) => normalized.includes(word));
 }
+
+// قراءة JSON في جسم الطلب (يستخدمها مسار الإشعارات /api/push)
+app.use(express.json({ limit: '1mb' }));
+
+// إشعارات الخلفية: بتشتغل لما FIREBASE_SERVICE_ACCOUNT يكون موجود على Railway
+attachPush(app, io);
 
 // إعدادات CORS للسماح بالاتصال من Flutter Web
 const io = new Server(server, {
