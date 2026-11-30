@@ -2,6 +2,7 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const multer = require('multer');
+const createTileMatchOnline = require('./tileMatchOnline');
 
 const app = express();
 const server = http.createServer(app);
@@ -182,8 +183,11 @@ function endGame(roomCode) {
   room.currentQuestionIndex = 0;
 }
 
+const tileMatchOnline = createTileMatchOnline(io);
+
 io.on('connection', (socket) => {
   console.log('⚡ Player connected:', socket.id);
+  tileMatchOnline.attach(socket);
 
   // --- 0. إنشاء وإرسال Player ID فريد للعميل عند الاتصال ---
   const playerId = generatePlayerId();
@@ -371,6 +375,9 @@ io.on('connection', (socket) => {
           }))
         };
       }
+      if (room.gameType === 'Tile Match') {
+        tileMatchOnline.start(roomCode, room.members);
+      }
       io.to(roomCode).emit('voiceRoomGameStarted', {
         roomCode,
         gameType: room.gameType
@@ -543,6 +550,12 @@ io.on('connection', (socket) => {
     const allReady = room.players.every(p => p.isHost || p.isReady);
     if (!allReady) {
       return socket.emit('error', 'يجب أن يكون جميع اللاعبين جاهزين (Ready) لبدء اللعبة!');
+    }
+
+    if (room.gameType === 'Tile Match') {
+      room.status = 'playing';
+      tileMatchOnline.start(roomCode, room.players);
+      return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
     }
 
     room.status = 'playing';
