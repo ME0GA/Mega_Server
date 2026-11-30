@@ -27,7 +27,12 @@ async function deleteRoom(ref) {
   await ref.delete();
 }
 
+let busy = false;
 async function sweepOnce(now = Date.now()) {
+  if (busy) return { skipped: 'busy' };
+  busy = true;
+  try {
+  status.lastError = '';
   status.runs += 1;
   status.lastRunAt = new Date(now).toISOString();
   const adminApp = getAdmin();
@@ -41,40 +46,44 @@ async function sweepOnce(now = Date.now()) {
   const db = adminApp.firestore();
   const Ts = adminApp.firestore.Timestamp;
   const queries = [
-    () => db.collection(ROOMS).where('ended_at', '<=', Ts.fromMillis(now - LIFETIME_MS)).limit(PAGE).get(),
-    () => db.collection(ROOMS).where('expires_at', '<=', Ts.fromMillis(now)).limit(PAGE).get(),
+    () => db.collection(ROOMS).where('ended_at', '<=', Ts.fromMillis(now - LIFETIME_MS)).orderBy('ended_at'),
+    () => db.collection(ROOMS).where('expires_at', '<=', Ts.fromMillis(now)).orderBy('expires_at'),
   ];
   let deleted = 0;
   for (let qi = 0; qi < queries.length; qi++) {
+    let cursor = null;
     for (let page = 0; page < MAX_PAGES; page++) {
       let snap;
       try {
-        snap = await queries[qi]();
+        let query = queries[qi]().limit(PAGE);
+        if (cursor) query = query.startAfter(cursor);
+        snap = await query.get();
       } catch (e) {
         status.lastError = String(e && e.message ? e.message : e).slice(0, 200);
         break;
       }
       if (snap.empty) break;
-      let progressed = 0;
+      cursor = snap.docs[snap.docs.length - 1];
       for (const d of snap.docs) {
         // a finished room is governed by ended_at, never by later idle writes
         if (qi === 1 && d.get('ended_at')) continue;
         try {
           await deleteRoom(d.ref);
           deleted += 1;
-          progressed += 1;
+
         } catch (e) {
           status.failedRooms += 1;
           status.lastError = String(e && e.message ? e.message : e).slice(0, 200);
         }
       }
-      if (progressed === 0) break; // nothing deletable on this page: avoid looping on it
+      if (snap.docs.length < PAGE) break;
     }
   }
   status.lastDeleted = deleted;
   status.totalDeleted += deleted;
   if (deleted) console.log('uno sweep deleted', deleted);
   return { deleted };
+  } finally { busy = false; }
 }
 
 function startUnoRoomSweep() {
