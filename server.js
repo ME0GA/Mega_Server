@@ -271,7 +271,9 @@ function endGame(roomCode) {
   room.currentQuestionIndex = 0;
 }
 
-const tileMatchOnline = createTileMatchOnline(io);
+const tileMatchOnline = createTileMatchOnline(io, {
+  getVoiceRoom: (code) => voiceRooms[code] || null
+});
 
 io.on('connection', (socket) => {
   console.log('⚡ Player connected:', socket.id);
