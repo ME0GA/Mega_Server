@@ -272,7 +272,19 @@ function endGame(roomCode) {
 }
 
 const tileMatchOnline = createTileMatchOnline(io, {
-  getVoiceRoom: (code) => voiceRooms[code] || null
+  // Tile Match can be launched from a voice room or from a plain game room
+  // (createRoom/startGame): both can ask for a rematch lobby.
+  getVoiceRoom: (code) => {
+    if (voiceRooms[code]) return voiceRooms[code];
+    const room = rooms[code];
+    if (!room) return null;
+    return {
+      gameType: room.gameType,
+      host: room.host,
+      members: room.players,
+      gamePlayers: room.maxPlayers
+    };
+  }
 });
 
 io.on('connection', (socket) => {
