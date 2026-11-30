@@ -14,6 +14,22 @@ const upload = multer({
 });
 const musicFiles = new Map();
 
+// نفس قائمة الكلمات الممنوعة اللي في التطبيق، والفلتر هنا كمان عشان أي رسالة
+// توصل للسيرفر تتفحص قبل ما تتبعت لغرفة كاملة.
+const BANNED_WORDS = [
+  'fuck', 'fuk', 'shit', 'bitch', 'bastard', 'asshole', 'dickhead', 'pussy',
+  'cunt', 'whore', 'slut', 'nigga', 'nigger', 'faggot', 'rape', 'porn',
+  'nazi', 'hitler', 'kys'
+];
+
+function containsBannedWord(text) {
+  const normalized = String(text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0600-\u06FF]/g, '');
+  if (!normalized) return false;
+  return BANNED_WORDS.some((word) => normalized.includes(word));
+}
+
 // إعدادات CORS للسماح بالاتصال من Flutter Web
 const io = new Server(server, {
   cors: {
@@ -319,9 +335,13 @@ io.on('connection', (socket) => {
 
     if (action === 'sendMessage') {
       const message = String(data.message || '').trim().slice(0, 300);
+      if (message && containsBannedWord(message)) {
+        return socket.emit('voiceRoomError', 'الرسالة فيها كلمة ممنوعة');
+      }
       if (message) {
         io.to(roomCode).emit('voiceRoomMessage', {
           senderId: socket.id,
+          senderUid: member.uid || '',
           senderName: member.name,
           message,
           timestamp: Date.now()
@@ -447,6 +467,7 @@ io.on('connection', (socket) => {
         { 
           id: socket.id, 
           playerId: socket.playerId,
+          uid: String(data.uid || '').trim(),
           name: playerName, 
           isHost: true, 
           isReady: true, 
@@ -483,6 +504,7 @@ io.on('connection', (socket) => {
     const newPlayer = {
       id: socket.id,
       playerId: socket.playerId,
+      uid: String(data.uid || '').trim(),
       name: playerName || 'Guest',
       isHost: false,
       isReady: false,
@@ -660,3 +682,4 @@ const PORT = process.env.PORT || 3000;
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 Server running on port ${PORT}`);
 });
+
