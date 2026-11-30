@@ -1,0 +1,12 @@
+# dependencies
+node_modules/
+
+# local env and secrets
+.env
+.env.*
+!.env.example
+
+# logs and OS noise
+*.log
+npm-debug.log*
+.DS_Store
