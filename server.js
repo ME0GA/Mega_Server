@@ -391,6 +391,17 @@ io.on('connection', (socket) => {
     emitVoiceRoomState(roomCode);
   });
 
+  // A reload puts the player back in their last room. Ask first, so a room
+  // that was closed in the meantime is forgotten instead of retried on every
+  // load and left sitting on a dead seat.
+  socket.on('checkVoiceRoom', (data = {}) => {
+    const roomCode = String(data.roomCode || '').trim();
+    socket.emit('voiceRoomStatus', {
+      roomCode,
+      exists: !!voiceRooms[roomCode]
+    });
+  });
+
   socket.on('voiceRoomAction', (data = {}) => {
     const roomCode = String(data.roomCode || '').trim();
     const room = voiceRooms[roomCode];
