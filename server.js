@@ -34,9 +34,6 @@ function containsBannedWord(text) {
 // قراءة JSON في جسم الطلب (يستخدمها مسار الإشعارات /api/push)
 app.use(express.json({ limit: '1mb' }));
 
-// إشعارات الخلفية: بتشتغل لما FIREBASE_SERVICE_ACCOUNT يكون موجود على Railway
-attachPush(app, io);
-
 // إعدادات CORS للسماح بالاتصال من Flutter Web
 const io = new Server(server, {
   cors: {
@@ -44,6 +41,9 @@ const io = new Server(server, {
     methods: ["GET", "POST"]
   }
 });
+
+// إشعارات الخلفية: بتشتغل لما FIREBASE_SERVICE_ACCOUNT يكون موجود على Railway
+attachPush(app, io);
 
 // مسار رئيسي للتأكد أن السيرفر شغال لما تفتحه في المتصفح
 app.get('/', (req, res) => {
@@ -689,4 +689,5 @@ const PORT = process.env.PORT || 3000;
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 Server running on port ${PORT}`);
 });
+
 
