@@ -420,6 +420,12 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       const emoji = String((data && data.emoji) || '').slice(0, 8);
       if (!emoji) return;
       const lobby = lobbies.get(code);
+      const race = races.get(code);
+      // Only a player of that room may post into it: the code comes from the
+      // client, so anyone could otherwise spray emotes into any room.
+      const inLobby = lobby && lobby.players.some(p => p.id === socket.id);
+      const inRace = race && race.players.some(p => p.id === socket.id);
+      if (!inLobby && !inRace) return;
       const me = lobby && lobby.players.find(p => p.id === socket.id);
       io.to(code).emit('tileMatchEmote', {
         id: socket.id,
