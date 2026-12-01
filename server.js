@@ -9,6 +9,31 @@ const { attachPush } = require('./push');
 const { attachIdentity, uidOf, getAdmin } = require('./identity');
 const { startUnoRoomSweep, sweepStatus } = require('./unoRoomSweep');
 
+// A refused game start must reach the player as a reason they can read: a
+// stable code the client can localize, plus text in the room's own language.
+const GAME_NAME_AR = {
+  Ludo: 'لودو',
+  Racing: 'سباق',
+  Chess: 'شطرنج',
+  UNO: 'أونو',
+  'Tile Match': 'مباراة البلاطات',
+};
+
+function startRefused(room, code, min, max) {
+  const isArabic = room && (room.language === 'ar' || room.language === 'العربية');
+  const game = (room && room.gameType) || '';
+  const name = isArabic ? GAME_NAME_AR[game] || game : game;
+  const messages = {
+    needPlayers: isArabic
+      ? `${name} محتاج من ${min} لـ ${max} لاعبين`
+      : `${name} needs ${min} to ${max} players`,
+    needTwo: isArabic
+      ? `${name} محتاج لاعبين اتنين بالظبط`
+      : `${name} needs exactly two players`,
+  };
+  return { code, game, min, max, message: messages[code] || code };
+}
+
 const app = express();
 const server = http.createServer(app);
 app.set('trust proxy', 1);
@@ -668,10 +693,10 @@ io.on('connection', (socket) => {
         };
       }
       if (room.gameType === 'Chess' && !chessOnline.start(roomCode, room.members)) {
-        return socket.emit('error', 'Chess needs exactly two players');
+        return socket.emit('error', startRefused(room, 'needTwo', 2, 2));
       }
       if ((room.gameType === 'Ludo' || room.gameType === 'Racing') && !partyGames.start(room.gameType, roomCode, room.members)) {
-        return socket.emit('error', room.gameType + ' needs 2 to 4 players');
+        return socket.emit('error', startRefused(room, 'needPlayers', 2, 4));
       }
       if (room.gameType === 'Tile Match') {
         tileMatchOnline.start(roomCode, room.members);
@@ -859,13 +884,13 @@ io.on('connection', (socket) => {
     }
 
     if (room.gameType === 'Chess') {
-      if (!chessOnline.start(roomCode, room.players)) return socket.emit('error', 'Chess needs exactly two players');
+      if (!chessOnline.start(roomCode, room.players)) return socket.emit('error', startRefused(room, 'needTwo', 2, 2));
       room.status = 'playing';
       return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
     }
 
     if (room.gameType === 'Ludo' || room.gameType === 'Racing') {
-      if (!partyGames.start(room.gameType, roomCode, room.players)) return socket.emit('error', room.gameType + ' needs 2 to 4 players');
+      if (!partyGames.start(room.gameType, roomCode, room.players)) return socket.emit('error', startRefused(room, 'needPlayers', 2, 4));
       room.status = 'playing';
       return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
     }
