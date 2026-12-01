@@ -4,6 +4,7 @@ const { Server } = require('socket.io');
 const multer = require('multer');
 const createTileMatchOnline = require('./tileMatchOnline');
 const createChessOnline = require('./chessOnline');
+const createPartyGames = require('./partyGames');
 const { attachPush } = require('./push');
 const { attachIdentity, uidOf, getAdmin } = require('./identity');
 const { startUnoRoomSweep, sweepStatus } = require('./unoRoomSweep');
@@ -325,6 +326,7 @@ function endGame(roomCode) {
 }
 
 const chessOnline = createChessOnline(io);
+const partyGames = createPartyGames(io);
 const tileMatchOnline = createTileMatchOnline(io, {
   // Tile Match can be launched from a voice room or from a plain game room
   // (createRoom/startGame): both can ask for a rematch lobby.
@@ -345,6 +347,7 @@ io.on('connection', (socket) => {
   console.log('⚡ Player connected:', socket.id);
   tileMatchOnline.attach(socket);
   chessOnline.attach(socket);
+  partyGames.attach(socket);
 
   // --- 0. إنشاء وإرسال Player ID فريد للعميل عند الاتصال ---
   const playerId = generatePlayerId();
@@ -651,6 +654,9 @@ io.on('connection', (socket) => {
       if (room.gameType === 'Chess' && !chessOnline.start(roomCode, room.members)) {
         return socket.emit('error', 'Chess needs exactly two players');
       }
+      if ((room.gameType === 'Ludo' || room.gameType === 'Racing') && !partyGames.start(room.gameType, roomCode, room.members)) {
+        return socket.emit('error', room.gameType + ' needs 2 to 4 players');
+      }
       if (room.gameType === 'Tile Match') {
         tileMatchOnline.start(roomCode, room.members);
       }
@@ -800,6 +806,7 @@ io.on('connection', (socket) => {
   socket.on('leaveRoom', (data = {}) => {
     const { roomCode } = data;
     chessOnline.leave(roomCode, socket);
+    partyGames.leave(roomCode, socket);
     const room = rooms[roomCode];
     if (room) {
       socket.leave(roomCode);
@@ -837,6 +844,12 @@ io.on('connection', (socket) => {
 
     if (room.gameType === 'Chess') {
       if (!chessOnline.start(roomCode, room.players)) return socket.emit('error', 'Chess needs exactly two players');
+      room.status = 'playing';
+      return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
+    }
+
+    if (room.gameType === 'Ludo' || room.gameType === 'Racing') {
+      if (!partyGames.start(room.gameType, roomCode, room.players)) return socket.emit('error', room.gameType + ' needs 2 to 4 players');
       room.status = 'playing';
       return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
     }
@@ -896,6 +909,7 @@ io.on('connection', (socket) => {
 
   socket.on('disconnect', () => {
     chessOnline.disconnect(socket);
+    partyGames.disconnect(socket);
     if (socket.playerId) usedPlayerIds.delete(socket.playerId);
     removeVoiceMember(socket, socket.voiceRoomCode);
     for (const code in rooms) {
