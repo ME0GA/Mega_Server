@@ -85,31 +85,27 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     return out;
   }
 
-  /** The queue each side plays its boxes in. The server owns it so every
-   *  member of a side sees the same order on their own phone: a client may
-   *  propose one, the server checks it belongs to that side and relays it. */
-  function teamOrderOf(race) {
+  /** The order card a team is working on: collect N tiles of one symbol for a
+   *  reward. It is the same card on every phone of that side, so the server
+   *  owns it and relays every bump the teammates make. */
+  function teamOrdersOf(race) {
     const out = {};
-    TEAM_IDS.forEach(id => { out[id] = ((race.teamOrder && race.teamOrder[id]) || []).slice(); });
+    TEAM_IDS.forEach(id => {
+      const card = race.teamOrders && race.teamOrders[id];
+      out[id] = card ? { ...card } : null;
+    });
     return out;
   }
 
   function orderView(race) {
-    return { order: teamOrderOf(race), done: Array.from(race.doneOrder || []) };
+    return { orders: teamOrdersOf(race) };
   }
 
-  function broadcastOrder(race) {
-    io.to(race.roomCode).emit('tileMatchOrder', { roomCode: race.roomCode, ...orderView(race) });
-  }
-
-  /** Takes a member who left the room out of his side's queue. */
-  function dropFromOrder(race, id) {
-    TEAM_IDS.forEach(t => {
-      if (race.teamOrder && race.teamOrder[t]) {
-        race.teamOrder[t] = race.teamOrder[t].filter(x => x !== id);
-      }
+  function broadcastOrders(race) {
+    io.to(race.roomCode).emit('tileMatchOrder', {
+      roomCode: race.roomCode,
+      orders: teamOrdersOf(race)
     });
-    if (race.doneOrder) race.doneOrder.delete(id);
   }
 
   // ----------------------------------------------------------------- lobby
@@ -297,11 +293,7 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       timers: []
     };
     race.timers.push(setTimeout(() => go(race), READY_TIMEOUT_MS));
-    race.teamOrder = {};
-    TEAM_IDS.forEach(id => {
-      race.teamOrder[id] = race.players.filter(p => p.team === id).map(p => p.id);
-    });
-    race.doneOrder = new Set();
+    race.teamOrders = {};
     races.set(roomCode, race);
     return race;
   }
@@ -383,8 +375,6 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     race.extraIds.delete(socket.id);
     const p = findPlayer(race, socket.id);
     if (!p) return;
-    dropFromOrder(race, p.id);
-    broadcastOrder(race);
     if (race.status === 'waiting') {
       race.players = race.players.filter(x => x !== p);
       io.to(race.roomCode).emit('tileMatchPlayerDone', { id: p.id, name: p.name, state: 'left', rank: 0, progress: p.progress });
@@ -594,23 +584,32 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       checkEnd(race);
     });
 
-    // ---- shared team order: one queue per side, the same on every phone
+    // ---- the team's order card: one card per side, the same on every phone
     socket.on('tileMatchOrderSet', (data = {}) => {
       const race = raceOf(data);
       if (!race || race.status !== 'racing') return;
       const me = findPlayer(race, socket.id);
       if (!me || !me.team) return;
-      const ids = Array.isArray(data.order) ? data.order.map(String) : [];
-      const mates = race.players.filter(p => p.team === me.team).map(p => p.id);
-      const seen = new Set();
-      const next = [];
-      ids.forEach(id => {
-        if (mates.indexOf(id) >= 0 && !seen.has(id)) { seen.add(id); next.push(id); }
-      });
-      // Nobody on the side can be dropped from his own queue by a client.
-      mates.forEach(id => { if (!seen.has(id)) next.push(id); });
-      race.teamOrder[me.team] = next;
-      broadcastOrder(race);
+      if (!race.teamOrders) race.teamOrders = {};
+      const current = race.teamOrders[me.team];
+      // A card is only replaced once it is finished: nobody rewrites the card
+      // his teammates are already working on.
+      if (current && !current.done) return;
+      const symbol = String((data && data.symbol) || '').slice(0, 24);
+      const target = Math.floor(Number(data && data.target));
+      const reward = Math.floor(Number(data && data.reward));
+      if (!symbol) return;
+      if (!(target >= 3 && target <= 6)) return;
+      race.teamOrders[me.team] = {
+        symbol,
+        target,
+        reward: reward > 0 && reward < 50 ? reward : 3,
+        cleared: 0,
+        done: false,
+        by: me.name,
+        at: Date.now()
+      };
+      broadcastOrders(race);
     });
 
     socket.on('tileMatchOrderBump', (data = {}) => {
@@ -618,26 +617,24 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       if (!race || race.status !== 'racing') return;
       const me = findPlayer(race, socket.id);
       if (!me || !me.team) return;
-      const target = findPlayer(race, String((data && data.targetId) || ''));
-      if (!target || target.team !== me.team) return;
-      const list = (race.teamOrder[me.team] || []).filter(x => x !== target.id);
-      list.push(target.id);
-      race.teamOrder[me.team] = list;
-      broadcastOrder(race);
-    });
-
-    socket.on('tileMatchOrderDone', (data = {}) => {
-      const race = raceOf(data);
-      if (!race || race.status !== 'racing') return;
-      const me = findPlayer(race, socket.id);
-      if (!me || !me.team) return;
-      const target = findPlayer(race, String((data && data.targetId) || socket.id));
-      if (!target || target.team !== me.team) return;
-      race.doneOrder.add(target.id);
-      const list = (race.teamOrder[me.team] || []).filter(x => x !== target.id);
-      list.push(target.id);
-      race.teamOrder[me.team] = list;
-      broadcastOrder(race);
+      const card = race.teamOrders && race.teamOrders[me.team];
+      if (!card || card.done) return;
+      const symbol = String((data && data.symbol) || '');
+      if (symbol && symbol !== card.symbol) return;
+      const amount = Math.floor(Number(data && data.amount));
+      if (!(amount >= 1 && amount <= 6)) return;
+      card.cleared = Math.min(card.target, card.cleared + amount);
+      if (card.cleared >= card.target) {
+        card.done = true;
+        card.doneBy = me.name;
+        io.to(race.roomCode).emit('tileMatchOrderComplete', {
+          roomCode: race.roomCode,
+          team: me.team,
+          card: { ...card },
+          by: { id: me.id, name: me.name }
+        });
+      }
+      broadcastOrders(race);
     });
 
     // ---- a help handed to a teammate: relayed to the room, and a deposit in
@@ -703,7 +700,7 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     resetLobby,
     hasLobby,
     clampPlayers,
-    teamOrderOf,
+    teamOrdersOf,
     _races: races,
     _lobbies: lobbies,
     RACE_SECONDS,
