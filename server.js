@@ -1,5 +1,6 @@
 const express = require('express');
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const { Server } = require('socket.io');
@@ -75,6 +76,68 @@ const UPLOAD_MAX_PER_WINDOW = 10;
 const uploadHits = new Map();
 let storedMusicBytes = 0;
 
+// ---- cover art -----------------------------------------------------------
+// Most song files carry their cover inside the file itself (an APIC frame in
+// an mp3, a picture block in a flac, a covr atom in an m4a). In all of them
+// the image is stored as raw bytes, so one scan for a JPEG or PNG signature
+// finds it without pulling in a metadata library.
+function findEmbeddedImage(buf) {
+  if (!buf || buf.length < 4096) return null;
+  const limit = Math.min(buf.length, 8 * 1024 * 1024);
+  for (let i = 0; i < limit - 4; i++) {
+    if (buf[i] === 0xff && buf[i + 1] === 0xd8 && buf[i + 2] === 0xff) {
+      const end = buf.indexOf(Buffer.from([0xff, 0xd9]), i + 3);
+      if (end > i + 1000 && end - i < 6 * 1024 * 1024) {
+        return { type: 'image/jpeg', data: buf.subarray(i, end + 2) };
+      }
+    }
+    if (buf[i] === 0x89 && buf[i + 1] === 0x50 && buf[i + 2] === 0x4e && buf[i + 3] === 0x47) {
+      const end = buf.indexOf(Buffer.from('IEND'), i);
+      if (end > i + 1000 && end - i < 6 * 1024 * 1024) {
+        return { type: 'image/png', data: buf.subarray(i, end + 8) };
+      }
+    }
+  }
+  return null;
+}
+
+// No cover inside the file: ask a free artwork service for one by title. Best
+// effort, in the background: the song plays with the letter tile until an
+// answer arrives, and nothing waits on it.
+function lookupRemoteArtwork(item) {
+  try {
+    const term = encodeURIComponent(String(item.title || '').trim().slice(0, 80));
+    if (!term) return;
+    const req = https.get(
+      'https://itunes.apple.com/search?term=' + term + '&entity=song&limit=1',
+      { timeout: 7000 },
+      (res) => {
+        let body = '';
+        res.on('data', (chunk) => {
+          body += chunk;
+          if (body.length > 200000) req.destroy();
+        });
+        res.on('end', () => {
+          try {
+            const found = JSON.parse(body);
+            const first = found && Array.isArray(found.results) ? found.results[0] : null;
+            const art = first ? String(first.artworkUrl100 || '') : '';
+            if (!art) return;
+            item.artRemote = art.replace('100x100bb', '600x600bb');
+            saveMusicIndex();
+          } catch (_) {
+            // Keep the letter tile.
+          }
+        });
+      }
+    );
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => {});
+  } catch (_) {
+    // Keep the letter tile.
+  }
+}
+
 function loadMusicIndex() {
   try {
     fs.mkdirSync(MUSIC_DIR, { recursive: true });
@@ -93,7 +156,12 @@ function loadMusicIndex() {
         size,
         addedBy: String(item.addedBy || ''),
         addedByName: String(item.addedByName || ''),
-        addedAt: Number(item.addedAt) || 0
+        addedAt: Number(item.addedAt) || 0,
+        artFile: fs.existsSync(path.join(MUSIC_DIR, String(item.id) + '.art'))
+          ? path.join(MUSIC_DIR, String(item.id) + '.art')
+          : '',
+        artType: String(item.artType || ''),
+        artRemote: String(item.artRemote || '')
       });
       storedMusicBytes += size;
     });
@@ -113,7 +181,9 @@ function saveMusicIndex() {
       size: item.size,
       addedBy: item.addedBy,
       addedByName: item.addedByName,
-      addedAt: item.addedAt
+      addedAt: item.addedAt,
+      artType: item.artType || '',
+      artRemote: item.artRemote || ''
     }));
     fs.writeFileSync(MUSIC_INDEX, JSON.stringify(list), 'utf8');
   } catch (_) {
@@ -130,7 +200,10 @@ function musicItemView(item) {
     addedBy: item.addedBy || '',
     addedByName: item.addedByName || '',
     addedAt: item.addedAt || 0,
-    url: `${baseUrl}/room-music/${item.id}`
+    url: `${baseUrl}/room-music/${item.id}`,
+    // The song's own cover, so every screen that lists a track can draw it.
+    art: item.artFile ? `${baseUrl}/room-music/${item.id}/art` : '',
+    artRemote: item.artRemote || ''
   };
 }
 
@@ -351,6 +424,20 @@ app.post('/api/room-music', upload.single('file'), (req, res) => {
     addedByName: String((req.body && req.body.addedByName) || '').slice(0, 60),
     addedAt: Date.now()
   };
+  // The cover: from the file itself when it carries one, otherwise looked up
+  // by title in the background.
+  const embedded = findEmbeddedImage(req.file.buffer);
+  if (embedded) {
+    try {
+      item.artFile = path.join(MUSIC_DIR, `${id}.art`);
+      item.artType = embedded.type;
+      fs.writeFileSync(item.artFile, embedded.data);
+    } catch (_) {
+      // The song still plays without a cover.
+    }
+  } else {
+    lookupRemoteArtwork(item);
+  }
   // Picking a song from a phone does not put it in the shared library: it is
   // held here until the host or the co-host adopts it.
   pendingMusic.set(id, item);
@@ -369,6 +456,18 @@ app.get('/api/music-library', (req, res) => {
   res.set('Access-Control-Allow-Origin', '*');
   res.set('Cache-Control', 'no-store');
   res.json({ tracks: musicLibraryList() });
+});
+
+// The cover of one track, stored beside the song.
+app.get('/room-music/:id/art', (req, res) => {
+  const music = musicById(req.params.id);
+  if (!music || !music.artFile || !fs.existsSync(music.artFile)) {
+    return res.status(404).end();
+  }
+  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Cache-Control', 'public, max-age=86400');
+  res.type(music.artType || 'image/jpeg');
+  fs.createReadStream(music.artFile).pipe(res);
 });
 
 app.get('/room-music/:id', (req, res) => {
@@ -977,6 +1076,7 @@ io.on('connection', (socket) => {
         title: String(track.title || track.name || 'Music').slice(0, 120),
         name: String(track.name || track.title || 'Music').slice(0, 120),
         url: String(track.url || '').slice(0, 500),
+        art: String(track.art || track.artRemote || '').slice(0, 500),
         addedBy: member.uid || socket.id,
         addedByName: member.name,
         addedBySocket: socket.id,
@@ -1563,4 +1663,3 @@ server.listen(PORT, '0.0.0.0', () => {
 
 // للاختبارات: بتفتح السيرفر على بورت عشوائي وتقرا العنوان من هنا.
 module.exports = { app, server, io };
-
