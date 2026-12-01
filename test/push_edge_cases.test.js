@@ -62,9 +62,75 @@ async function sanitisingChecks() {
     'no newline in room invite body'
   );
 
+  // Bidi override / isolate / zero-width
+  ok(
+    pushText('friend_request', 'ar', { name: 'Omar\u202eSara' }).body === 'Omar Sara أرسل لك طلب صداقة',
+    'RTL override stripped from name'
+  );
+  ok(
+    !/[\u202a-\u202e\u2066-\u2069\u200b-\u200f\ufeff]/.test(
+      pushText('friend_request', 'en', { name: 'Omar\u2066Sara\u2069\u200b\u200e' }).body
+    ),
+    'bidi isolate and zero-width chars stripped'
+  );
+  ok(
+    pushText('message', 'en', { name: '\u200b\u200e\u200f\ufeffSara\u200b' }).title === 'Sara',
+    'zero-width chars stripped, name preserved'
+  );
+
+  // Very long text: slicing happens after cleaning
+  ok(
+    pushText('message', 'en', { name: 'A'.repeat(100) }).title === 'A'.repeat(30),
+    'very long name sliced to 30 chars'
+  );
+  ok(
+    pushText('message', 'en', { name: 'A'.repeat(100) }).title.length === 30,
+    'very long name length is 30'
+  );
+  ok(
+    pushText('room_invite', 'en', { name: 'Omar', roomName: 'R'.repeat(100) }).body ===
+      'Omar invited you to ' + 'R'.repeat(40),
+    'very long room name sliced to 40 chars'
+  );
+
+  // Empty text after cleaning: name falls back to 'Kivoo', room falls back to generic text
+  ok(
+    pushText('message', 'en', { name: '   \n\t\u202e\u200b  ' }).title === 'Kivoo',
+    'name empty after cleaning falls back to Kivoo'
+  );
+  ok(pushText('message', 'en', { name: null }).title === 'Kivoo', 'null name falls back to Kivoo');
+  ok(pushText('message', 'en', { name: undefined }).title === 'Kivoo', 'undefined name falls back to Kivoo');
+  ok(pushText('message', 'en', { name: '' }).title === 'Kivoo', 'empty name falls back to Kivoo');
+  ok(
+    pushText('room_invite', 'en', { name: 'Omar', roomName: '\n\u202e   ' }).body ===
+      'Omar invited you to a room',
+    'room name empty after cleaning uses generic room text'
+  );
+  ok(
+    pushText('room_invite', 'ar', { name: 'Omar', roomName: '   ' }).body === 'Omar دعاك إلى غرفة',
+    'room name empty after cleaning, Arabic generic text'
+  );
+  ok(
+    pushText('room_invite', 'ar', { name: 'سارة', roomName: 'ليلة الألعاب' }).body ===
+      'سارة دعاك إلى غرفة ليلة الألعاب',
+    'Arabic name and room preserved'
+  );
 }
 
 async function rateChecks() {
+  // Per-target limit is independent between two different recipients.
+  // rateAllowed(uid, kind, targetUid), RATE_MAX_PER_TARGET = 10.
+  const sender1 = freshUid('per-target');
+  const victimA = freshUid('victim-a');
+  const victimB = freshUid('victim-b');
+  let toA = 0;
+  for (let i = 0; i < 12; i++) if (rateAllowed(sender1, 'message', victimA)) toA += 1;
+  ok(toA === 10, 'per-target: one recipient capped at 10 per hour');
+  let toB = 0;
+  for (let i = 0; i < 12; i++) if (rateAllowed(sender1, 'message', victimB)) toB += 1;
+  ok(toB === 10, 'per-target: a different recipient is still reachable after first is capped');
+  ok(rateAllowed(sender1, 'message', freshUid('victim-c')) === true, 'per-target: a third recipient is still reachable');
+
   // Counter is per sender-to-recipient pair.
   const victimShared = freshUid('victim-shared');
   const senderA = freshUid('sender-a');
@@ -182,4 +248,3 @@ async function authChecks() {
   console.error('❌ push edge cases failed:', error.message);
   process.exit(1);
 });
-
