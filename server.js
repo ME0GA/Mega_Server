@@ -125,6 +125,9 @@ function lookupRemoteArtwork(item) {
             if (!art) return;
             item.artRemote = art.replace('100x100bb', '600x600bb');
             saveMusicIndex();
+            // Keep a copy here: the app draws the cover from this server, so
+            // the artwork survives the outside service changing or blocking us.
+            downloadArtwork(item);
           } catch (_) {
             // Keep the letter tile.
           }
@@ -135,6 +138,50 @@ function lookupRemoteArtwork(item) {
     req.on('error', () => {});
   } catch (_) {
     // Keep the letter tile.
+  }
+}
+
+// Pulls a looked-up cover down once and stores it beside the song, so every
+// screen can draw it from this server instead of a foreign URL.
+function downloadArtwork(item) {
+  if (!item || item.artFile || item.artTried) return;
+  const url = String(item.artRemote || '');
+  if (!url) return;
+  item.artTried = true;
+  try {
+    const req = https.get(url, { timeout: 8000 }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        return;
+      }
+      const chunks = [];
+      let total = 0;
+      res.on('data', (chunk) => {
+        total += chunk.length;
+        if (total > 4 * 1024 * 1024) {
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => {
+        if (!chunks.length) return;
+        try {
+          const buf = Buffer.concat(chunks);
+          const image = findEmbeddedImage(buf) || { type: 'image/jpeg', data: buf };
+          item.artFile = path.join(MUSIC_DIR, String(item.id) + '.art');
+          item.artType = image.type;
+          fs.writeFileSync(item.artFile, image.data);
+          saveMusicIndex();
+        } catch (_) {
+          // The letter tile stays.
+        }
+      });
+    });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => {});
+  } catch (_) {
+    // The letter tile stays.
   }
 }
 
@@ -193,6 +240,8 @@ function saveMusicIndex() {
 
 function musicItemView(item) {
   const baseUrl = process.env.PUBLIC_SERVER_URL || '';
+  // An older entry that only has a foreign cover URL gets its copy now.
+  if (!item.artFile && item.artRemote) downloadArtwork(item);
   return {
     id: item.id,
     title: item.title || item.name,
