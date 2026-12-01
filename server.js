@@ -629,6 +629,23 @@ io.on('connection', (socket) => {
       return;
     }
 
+    // The host widens or narrows the room while it is open, 2 to 8 seats.
+    // Never below the number already inside, so shrinking the limit throws
+    // nobody out; joins and the open-rooms list read the new cap at once.
+    if (action === 'setMaxMembers') {
+      if (room.host !== socket.id) {
+        return socket.emit('voiceRoomError', 'المالك فقط يستطيع تغيير عدد الأعضاء');
+      }
+      const cap = Math.floor(Number(data.maxMembers));
+      if (!Number.isFinite(cap) || cap < 2 || cap > 8) return;
+      if (cap < room.members.length) {
+        return socket.emit('voiceRoomError', 'العدد الجديد أقل من الموجودين في الغرفة');
+      }
+      room.maxMembers = cap;
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
     if (action === 'changeRoomType') {
       if (room.host !== socket.id) {
         return socket.emit('voiceRoomError', 'المالك فقط يستطيع تغيير نوع الغرفة');
@@ -1056,3 +1073,4 @@ server.listen(PORT, '0.0.0.0', () => {
 
 // للاختبارات: بتفتح السيرفر على بورت عشوائي وتقرا العنوان من هنا.
 module.exports = { app, server, io };
+
