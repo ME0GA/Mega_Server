@@ -554,11 +554,14 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'transferHost') {
-      if (room.host !== socket.id) {
-        return socket.emit('voiceRoomError', 'المالك الحالي فقط يستطيع نقل الملكية');
+      if (room.host !== socket.id && member.isCoHost !== true) {
+        return socket.emit('voiceRoomError', 'المالك أو المساعد فقط يستطيع نقل الملكية');
       }
       const nextHost = room.members.find(item => item.id === String(data.memberId || ''));
       if (!nextHost) return;
+      if (nextHost.id === socket.id && room.host !== socket.id) {
+        return socket.emit('voiceRoomError', 'المساعد لا يستطيع نقل الملكية لنفسه');
+      }
       const prevHostId = room.host;
       room.members.forEach(item => { item.isHost = item.id === nextHost.id; });
       room.host = nextHost.id;
@@ -645,8 +648,8 @@ io.on('connection', (socket) => {
     // member-management powers but can never kick or remove the host, and
     // only the host names or drops the co-host.
     if (action === 'setCoHost') {
-      if (room.host !== socket.id) {
-        return socket.emit('voiceRoomError', 'المالك فقط يستطيع اختيار المساعد');
+      if (room.host !== socket.id && member.isCoHost !== true) {
+        return socket.emit('voiceRoomError', 'المالك أو المساعد فقط يستطيع اختيار المساعد');
       }
       const picked = room.members.find(item => item.id === String(data.memberId || ''));
       if (!picked || picked.id === socket.id) return;
@@ -657,7 +660,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'removeCoHost') {
-      if (room.host !== socket.id) return;
+      if (room.host !== socket.id && member.isCoHost !== true) return;
       room.coHost = null;
       room.members.forEach(item => { item.isCoHost = false; });
       emitVoiceRoomState(roomCode);
@@ -681,8 +684,8 @@ io.on('connection', (socket) => {
     // Never below the number already inside, so shrinking the limit throws
     // nobody out; joins and the open-rooms list read the new cap at once.
     if (action === 'setMaxMembers') {
-      if (room.host !== socket.id) {
-        return socket.emit('voiceRoomError', 'المالك فقط يستطيع تغيير عدد الأعضاء');
+      if (room.host !== socket.id && member.isCoHost !== true) {
+        return socket.emit('voiceRoomError', 'المالك أو المساعد فقط يستطيع تغيير عدد الأعضاء');
       }
       const cap = Math.floor(Number(data.maxMembers));
       if (!Number.isFinite(cap) || cap < 2 || cap > 8) return;
@@ -695,8 +698,8 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'changeRoomType') {
-      if (room.host !== socket.id) {
-        return socket.emit('voiceRoomError', 'المالك فقط يستطيع تغيير نوع الغرفة');
+      if (room.host !== socket.id && member.isCoHost !== true) {
+        return socket.emit('voiceRoomError', 'المالك أو المساعد فقط يستطيع تغيير نوع الغرفة');
       }
       room.roomType = String(data.roomType || room.roomType);
       io.to(roomCode).emit('voiceRoomRoomTypeChanged', {
@@ -743,7 +746,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'prepareGame') {
-      if (room.host !== socket.id) return;
+      if (room.host !== socket.id && member.isCoHost !== true) return;
       const preparedGame = String(data.gameType || room.gameType || 'Quiz Game');
       room.gameType = preparedGame;
       room.preparedGame = {
@@ -759,8 +762,8 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'launchGame') {
-      if (room.host !== socket.id) {
-        return socket.emit('voiceRoomError', 'المالك فقط يستطيع بدء اللعبة');
+      if (room.host !== socket.id && member.isCoHost !== true) {
+        return socket.emit('voiceRoomError', 'المالك أو المساعد فقط يستطيع بدء اللعبة');
       }
       room.gameType = String(data.gameType || room.gameType || 'Quiz Game');
       if (room.gameType === 'Quiz Game') {
@@ -816,7 +819,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'musicRequestDecision') {
-      if (room.host !== socket.id) return;
+      if (room.host !== socket.id && member.isCoHost !== true) return;
       const requesterId = String(data.requesterId || '');
       if (requesterId) {
         io.to(requesterId).emit('voiceRoomMusicDecision', {
