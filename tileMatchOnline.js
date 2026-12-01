@@ -23,7 +23,7 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
   // ---------------------------------------------------------------- helpers
 
   function publicPlayers(race) {
-    return race.players.map(p => ({ id: p.id, name: p.name, state: p.state }));
+    return race.players.map(p => ({ id: p.id, name: p.name, state: p.state, team: p.team || '' }));
   }
 
   function findPlayer(race, socketId) {
@@ -46,6 +46,68 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     return Math.min(MAX_PLAYERS, Math.max(MIN_PLAYERS, n));
   }
 
+  // ----------------------------------------------------------------- teams
+
+  /** The two sides a room is split into. Every race is side against side,
+   *  even when only two people are in the room. */
+  const TEAM_IDS = ['A', 'B'];
+
+  /** Splits a roster into the two teams by join order: seats alternate A, B,
+   *  A, B. The order is the join order, so a new arrival only ever fills the
+   *  shorter side instead of moving somebody who is already seated. */
+  function assignTeams(players) {
+    (players || []).forEach((p, i) => {
+      p.team = TEAM_IDS[i % TEAM_IDS.length];
+    });
+    return players;
+  }
+
+  /** The team list the clients draw their HUD from: the side id and who is on
+   *  it, in join order. */
+  function teamsOf(players) {
+    return TEAM_IDS.map(id => ({
+      id,
+      players: (players || []).filter(p => p.team === id).map(p => p.id)
+    }));
+  }
+
+  /** How far each side is through the level: the average progress of its
+   *  members, so a side of two with one finished player and one at 40% reads
+   *  70%. A side with nobody on it reads 0. */
+  function teamProgressOf(race) {
+    const out = {};
+    TEAM_IDS.forEach(id => {
+      const members = race.players.filter(p => p.team === id);
+      out[id] = members.length
+        ? members.reduce((sum, p) => sum + (p.progress || 0), 0) / members.length
+        : 0;
+    });
+    return out;
+  }
+
+  /** The order card a team is working on: collect N tiles of one symbol for a
+   *  reward. It is the same card on every phone of that side, so the server
+   *  owns it and relays every bump the teammates make. */
+  function teamOrdersOf(race) {
+    const out = {};
+    TEAM_IDS.forEach(id => {
+      const card = race.teamOrders && race.teamOrders[id];
+      out[id] = card ? { ...card } : null;
+    });
+    return out;
+  }
+
+  function orderView(race) {
+    return { orders: teamOrdersOf(race) };
+  }
+
+  function broadcastOrders(race) {
+    io.to(race.roomCode).emit('tileMatchOrder', {
+      roomCode: race.roomCode,
+      orders: teamOrdersOf(race)
+    });
+  }
+
   // ----------------------------------------------------------------- lobby
 
   function lobbyView(lobby) {
@@ -57,10 +119,12 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       canRematch: true,
       hostId: lobby.hostId,
       maxPlayers: lobby.maxPlayers,
+      teams: teamsOf(lobby.players),
       players: lobby.players.map(p => ({
         id: p.id,
         name: p.name,
         ready: p.ready === true,
+        team: p.team || '',
         isHost: p.id === lobby.hostId
       }))
     };
@@ -78,6 +142,7 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       name: cleanName(m.name),
       ready: m.id === hostId
     }));
+    assignTeams(list);
     const lobby = {
       roomCode,
       hostId: hostId || (list[0] && list[0].id) || '',
@@ -101,6 +166,7 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       name: cleanName(member.name),
       ready: lobby.status !== 'lobby'
     });
+    assignTeams(lobby.players);
     broadcastLobby(lobby);
     return lobby;
   }
@@ -131,6 +197,7 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       nextHost.ready = true;
       io.to(roomCode).emit('tileMatchNotice', { kind: 'host', id: nextHost.id, name: nextHost.name });
     }
+    assignTeams(lobby.players);
     broadcastLobby(lobby);
     return lobby;
   }
@@ -168,7 +235,8 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       roomCode,
       seed: race.seed,
       durationSec: RACE_SECONDS,
-      players: race.players.map(p => ({ id: p.id, name: p.name }))
+      teams: teamsOf(race.players),
+      players: race.players.map(p => ({ id: p.id, name: p.name, team: p.team || '' }))
     });
     broadcastLobby(lobby);
     go(race);
@@ -205,8 +273,12 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     const list = (members || []).map(m => ({
       id: m.id,
       playerId: m.playerId,
-      name: cleanName(m.name)
+      name: cleanName(m.name),
+      team: m.team || ''
     }));
+    // A race started straight from the voice room has no lobby roster behind
+    // it, so the sides are assigned here instead.
+    if (list.some(m => !m.team)) assignTeams(list);
     const race = {
       roomCode,
       seed: Math.floor(Math.random() * 2147483646) + 1,
@@ -221,6 +293,7 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       timers: []
     };
     race.timers.push(setTimeout(() => go(race), READY_TIMEOUT_MS));
+    race.teamOrders = {};
     races.set(roomCode, race);
     return race;
   }
@@ -237,6 +310,7 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     race.status = 'racing';
     race.startAt = Date.now() + GO_DELAY_MS;
     io.to(race.roomCode).emit('tileMatchGo', {
+      ...orderView(race),
       roomCode: race.roomCode,
       seed: race.seed,
       durationSec: RACE_SECONDS,
@@ -263,7 +337,9 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       }
     }
     io.to(race.roomCode).emit('tileMatchPlayerDone', {
-      id: player.id, name: player.name, state, rank: player.rank, progress: player.progress
+      id: player.id, name: player.name, state, rank: player.rank,
+      progress: player.progress, team: player.team || '',
+      teamProgress: teamProgressOf(race)
     });
   }
 
@@ -271,7 +347,8 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     const winners = race.players.filter(p => p.state === 'won').sort((a, b) => a.rank - b.rank);
     const rest = race.players.filter(p => p.state !== 'won').sort((a, b) => b.progress - a.progress);
     return [...winners, ...rest].map((p, i) => ({
-      id: p.id, name: p.name, rank: i + 1, progress: p.progress, state: p.state
+      id: p.id, name: p.name, rank: i + 1, progress: p.progress, state: p.state,
+      team: p.team || ''
     }));
   }
 
@@ -333,12 +410,15 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
         return socket.emit('tileMatchError', { message: 'not in room' });
       }
       socket.emit('tileMatchInit', {
+        ...orderView(race),
         roomCode: race.roomCode,
         seed: race.seed,
         durationSec: RACE_SECONDS,
         status: race.status,
         role,
         me: socket.id,
+        teams: teamsOf(race.players),
+        teamProgress: teamProgressOf(race),
         players: publicPlayers(race),
         remainingSec: race.status === 'racing'
           ? Math.max(0, Math.round((race.startAt + RACE_SECONDS * 1000 - Date.now()) / 1000))
@@ -376,7 +456,10 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
           roomCode: lobby.roomCode,
           seed: race ? race.seed : 0,
           durationSec: RACE_SECONDS,
-          players: race ? race.players.map(p => ({ id: p.id, name: p.name })) : [],
+          teams: race ? teamsOf(race.players) : [],
+          players: race
+            ? race.players.map(p => ({ id: p.id, name: p.name, team: p.team || '' }))
+            : [],
           late: true
         });
       }
@@ -473,7 +556,12 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
         } catch (_) { /* ignore */ }
       }
       if (snap) me.snap = snap;
-      io.to(race.roomCode).emit('tileMatchProgress', { id: me.id, progress: me.progress });
+      io.to(race.roomCode).emit('tileMatchProgress', {
+        id: me.id,
+        progress: me.progress,
+        team: me.team || '',
+        teamProgress: teamProgressOf(race)
+      });
       if (snap) {
         race.watchers.forEach((target, watcherId) => {
           if (target === me.id) io.to(watcherId).emit('tileMatchSnap', { id: me.id, snap });
@@ -494,6 +582,92 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
         markDone(race, me, 'lost');
       }
       checkEnd(race);
+    });
+
+    // ---- the team's order card: one card per side, the same on every phone
+    socket.on('tileMatchOrderSet', (data = {}) => {
+      const race = raceOf(data);
+      if (!race || race.status !== 'racing') return;
+      const me = findPlayer(race, socket.id);
+      if (!me || !me.team) return;
+      if (!race.teamOrders) race.teamOrders = {};
+      const current = race.teamOrders[me.team];
+      // A card is only replaced once it is finished: nobody rewrites the card
+      // his teammates are already working on.
+      if (current && !current.done) return;
+      const symbol = String((data && data.symbol) || '').slice(0, 24);
+      const target = Math.floor(Number(data && data.target));
+      const reward = Math.floor(Number(data && data.reward));
+      if (!symbol) return;
+      if (!(target >= 3 && target <= 6)) return;
+      race.teamOrders[me.team] = {
+        symbol,
+        target,
+        reward: reward > 0 && reward < 50 ? reward : 3,
+        cleared: 0,
+        done: false,
+        by: me.name,
+        at: Date.now()
+      };
+      broadcastOrders(race);
+    });
+
+    socket.on('tileMatchOrderBump', (data = {}) => {
+      const race = raceOf(data);
+      if (!race || race.status !== 'racing') return;
+      const me = findPlayer(race, socket.id);
+      if (!me || !me.team) return;
+      const card = race.teamOrders && race.teamOrders[me.team];
+      if (!card || card.done) return;
+      const symbol = String((data && data.symbol) || '');
+      if (symbol && symbol !== card.symbol) return;
+      const amount = Math.floor(Number(data && data.amount));
+      if (!(amount >= 1 && amount <= 6)) return;
+      card.cleared = Math.min(card.target, card.cleared + amount);
+      if (card.cleared >= card.target) {
+        card.done = true;
+        card.doneBy = me.name;
+        io.to(race.roomCode).emit('tileMatchOrderComplete', {
+          roomCode: race.roomCode,
+          team: me.team,
+          card: { ...card },
+          by: { id: me.id, name: me.name }
+        });
+      }
+      broadcastOrders(race);
+    });
+
+    // ---- a help handed to a teammate: relayed to the room, and a deposit in
+    //      an out teammate's box brings him back on the same board.
+    socket.on('tileMatchGift', (data = {}) => {
+      const race = raceOf(data);
+      if (!race || race.status !== 'racing') return;
+      const me = findPlayer(race, socket.id);
+      if (!me || me.state !== 'playing') return;
+      const to = findPlayer(race, String((data && data.toId) || ''));
+      if (!to || to.id === me.id) return;
+      const kind = String((data && data.kind) || 'help').slice(0, 16);
+      const amount = Math.max(0, Math.min(99, Math.floor(Number(data.amount) || 1)));
+      io.to(race.roomCode).emit('tileMatchGift', {
+        roomCode: race.roomCode,
+        fromId: me.id, fromName: me.name,
+        toId: to.id, toName: to.name,
+        team: me.team || '', kind, amount
+      });
+      // Only a box deposit resumes somebody, only his own side, and only
+      // while the race is still running.
+      if (kind === 'box' && to.state === 'lost' && to.team === me.team) {
+        to.state = 'playing';
+        if (!(to.progress >= 0 && to.progress < 1)) to.progress = 0;
+        io.to(race.roomCode).emit('tileMatchPlayerState', {
+          id: to.id, name: to.name, state: 'playing', team: to.team || '',
+          progress: to.progress, teamProgress: teamProgressOf(race)
+        });
+        io.to(race.roomCode).emit('tileMatchResume', {
+          roomCode: race.roomCode, id: to.id, name: to.name,
+          by: me.id, byName: me.name, team: to.team || ''
+        });
+      }
     });
 
     socket.on('tileMatchWatch', (data = {}) => {
@@ -526,6 +700,7 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     resetLobby,
     hasLobby,
     clampPlayers,
+    teamOrdersOf,
     _races: races,
     _lobbies: lobbies,
     RACE_SECONDS,
@@ -534,4 +709,5 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     DEFAULT_PLAYERS
   };
 };
+
 

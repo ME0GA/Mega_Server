@@ -1,5 +1,8 @@
 const express = require('express');
 const http = require('http');
+const https = require('https');
+const fs = require('fs');
+const path = require('path');
 const { Server } = require('socket.io');
 const multer = require('multer');
 const createTileMatchOnline = require('./tileMatchOnline');
@@ -52,26 +55,294 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024 }
 });
-const musicFiles = new Map();
-// Room music lives in memory, so it needs a ceiling: without one, anyone can
-// fill the container by uploading until the process dies.
-const MAX_STORED_MUSIC_BYTES = 200 * 1024 * 1024;
-const MAX_MUSIC_FILES = 60;
+// One music library for the whole app, not one per room: a track uploaded in
+// any room is in every room, and it stays there after the room closes. Files
+// live on disk (MUSIC_DIR, point it at a mounted volume to survive a redeploy)
+// with an index beside them, so a restart does not empty the library.
+const MUSIC_DIR = process.env.MUSIC_DIR || path.join(__dirname, 'music-store');
+const MUSIC_INDEX = path.join(MUSIC_DIR, 'index.json');
+const musicFiles = new Map(); // id -> { id, file, name, title, contentType, size, addedBy, addedByName, addedAt }
+// A song picked from a phone is stored here first: it can play in its room,
+// but it only joins the shared library when the host or the co-host says so.
+const pendingMusic = new Map();
+const MAX_PENDING_MUSIC_FILES = 120;
+let pendingMusicBytes = 0;
+// Disk needs a ceiling too: without one, anyone can fill the container.
+const MAX_STORED_MUSIC_BYTES = 1500 * 1024 * 1024;
+const MAX_MUSIC_FILES = 300;
 const MUSIC_MIME = /^audio\/[a-z0-9.+-]+$/i;
 const UPLOAD_WINDOW_MS = 10 * 60 * 1000;
 const UPLOAD_MAX_PER_WINDOW = 10;
 const uploadHits = new Map();
 let storedMusicBytes = 0;
 
-function trimStoredMusic() {
-  while (musicFiles.size > MAX_MUSIC_FILES || storedMusicBytes > MAX_STORED_MUSIC_BYTES) {
-    const oldest = musicFiles.keys().next();
-    if (oldest.done) break;
-    const item = musicFiles.get(oldest.value);
-    if (item) storedMusicBytes -= item.buffer.length;
-    musicFiles.delete(oldest.value);
+// ---- cover art -----------------------------------------------------------
+// Most song files carry their cover inside the file itself (an APIC frame in
+// an mp3, a picture block in a flac, a covr atom in an m4a). In all of them
+// the image is stored as raw bytes, so one scan for a JPEG or PNG signature
+// finds it without pulling in a metadata library.
+function findEmbeddedImage(buf) {
+  if (!buf || buf.length < 4096) return null;
+  const limit = Math.min(buf.length, 8 * 1024 * 1024);
+  for (let i = 0; i < limit - 4; i++) {
+    if (buf[i] === 0xff && buf[i + 1] === 0xd8 && buf[i + 2] === 0xff) {
+      const end = buf.indexOf(Buffer.from([0xff, 0xd9]), i + 3);
+      if (end > i + 1000 && end - i < 6 * 1024 * 1024) {
+        return { type: 'image/jpeg', data: buf.subarray(i, end + 2) };
+      }
+    }
+    if (buf[i] === 0x89 && buf[i + 1] === 0x50 && buf[i + 2] === 0x4e && buf[i + 3] === 0x47) {
+      const end = buf.indexOf(Buffer.from('IEND'), i);
+      if (end > i + 1000 && end - i < 6 * 1024 * 1024) {
+        return { type: 'image/png', data: buf.subarray(i, end + 8) };
+      }
+    }
+  }
+  return null;
+}
+
+// No cover inside the file: ask a free artwork service for one by title. Best
+// effort, in the background: the song plays with the letter tile until an
+// answer arrives, and nothing waits on it.
+function lookupRemoteArtwork(item) {
+  try {
+    const term = encodeURIComponent(String(item.title || '').trim().slice(0, 80));
+    if (!term) return;
+    const req = https.get(
+      'https://itunes.apple.com/search?term=' + term + '&entity=song&limit=1',
+      { timeout: 7000 },
+      (res) => {
+        let body = '';
+        res.on('data', (chunk) => {
+          body += chunk;
+          if (body.length > 200000) req.destroy();
+        });
+        res.on('end', () => {
+          try {
+            const found = JSON.parse(body);
+            const first = found && Array.isArray(found.results) ? found.results[0] : null;
+            const art = first ? String(first.artworkUrl100 || '') : '';
+            if (!art) return;
+            item.artRemote = art.replace('100x100bb', '600x600bb');
+            saveMusicIndex();
+            // Keep a copy here: the app draws the cover from this server, so
+            // the artwork survives the outside service changing or blocking us.
+            downloadArtwork(item);
+          } catch (_) {
+            // Keep the letter tile.
+          }
+        });
+      }
+    );
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => {});
+  } catch (_) {
+    // Keep the letter tile.
   }
 }
+
+// Pulls a looked-up cover down once and stores it beside the song, so every
+// screen can draw it from this server instead of a foreign URL.
+function downloadArtwork(item) {
+  if (!item || item.artFile || item.artTried) return;
+  const url = String(item.artRemote || '');
+  if (!url) return;
+  item.artTried = true;
+  try {
+    const req = https.get(url, { timeout: 8000 }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        return;
+      }
+      const chunks = [];
+      let total = 0;
+      res.on('data', (chunk) => {
+        total += chunk.length;
+        if (total > 4 * 1024 * 1024) {
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => {
+        if (!chunks.length) return;
+        try {
+          const buf = Buffer.concat(chunks);
+          const image = findEmbeddedImage(buf) || { type: 'image/jpeg', data: buf };
+          item.artFile = path.join(MUSIC_DIR, String(item.id) + '.art');
+          item.artType = image.type;
+          fs.writeFileSync(item.artFile, image.data);
+          saveMusicIndex();
+        } catch (_) {
+          // The letter tile stays.
+        }
+      });
+    });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => {});
+  } catch (_) {
+    // The letter tile stays.
+  }
+}
+
+function loadMusicIndex() {
+  try {
+    fs.mkdirSync(MUSIC_DIR, { recursive: true });
+    const list = JSON.parse(fs.readFileSync(MUSIC_INDEX, 'utf8'));
+    (Array.isArray(list) ? list : []).forEach((item) => {
+      if (!item || !item.id) return;
+      const file = path.join(MUSIC_DIR, String(item.id));
+      if (!fs.existsSync(file)) return;
+      const size = Number(item.size) || 0;
+      musicFiles.set(String(item.id), {
+        id: String(item.id),
+        file,
+        name: String(item.name || 'music'),
+        title: String(item.title || item.name || 'music'),
+        contentType: String(item.contentType || 'audio/mpeg'),
+        size,
+        addedBy: String(item.addedBy || ''),
+        addedByName: String(item.addedByName || ''),
+        addedAt: Number(item.addedAt) || 0,
+        artFile: fs.existsSync(path.join(MUSIC_DIR, String(item.id) + '.art'))
+          ? path.join(MUSIC_DIR, String(item.id) + '.art')
+          : '',
+        artType: String(item.artType || ''),
+        artRemote: String(item.artRemote || '')
+      });
+      storedMusicBytes += size;
+    });
+  } catch (_) {
+    // First boot, or an unreadable index: start with an empty library.
+  }
+}
+
+function saveMusicIndex() {
+  try {
+    fs.mkdirSync(MUSIC_DIR, { recursive: true });
+    const list = Array.from(musicFiles.values()).map((item) => ({
+      id: item.id,
+      name: item.name,
+      title: item.title,
+      contentType: item.contentType,
+      size: item.size,
+      addedBy: item.addedBy,
+      addedByName: item.addedByName,
+      addedAt: item.addedAt,
+      artType: item.artType || '',
+      artRemote: item.artRemote || ''
+    }));
+    fs.writeFileSync(MUSIC_INDEX, JSON.stringify(list), 'utf8');
+  } catch (_) {
+    // A failed index write must never take a live room down.
+  }
+}
+
+function musicItemView(item) {
+  const baseUrl = process.env.PUBLIC_SERVER_URL || '';
+  // An older entry that only has a foreign cover URL gets its copy now.
+  if (!item.artFile && item.artRemote) downloadArtwork(item);
+  return {
+    id: item.id,
+    title: item.title || item.name,
+    name: item.name,
+    addedBy: item.addedBy || '',
+    addedByName: item.addedByName || '',
+    addedAt: item.addedAt || 0,
+    url: `${baseUrl}/room-music/${item.id}`,
+    // The song's own cover, so every screen that lists a track can draw it.
+    art: item.artFile ? `${baseUrl}/room-music/${item.id}/art` : '',
+    artRemote: item.artRemote || ''
+  };
+}
+
+function musicLibraryList() {
+  return Array.from(musicFiles.values())
+    .sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0))
+    .map(musicItemView);
+}
+
+function removeMusicItem(id) {
+  const item = musicFiles.get(String(id));
+  if (!item) return false;
+  musicFiles.delete(String(id));
+  storedMusicBytes -= item.size || 0;
+  try { fs.unlinkSync(item.file); } catch (_) { /* already gone */ }
+  saveMusicIndex();
+  return true;
+}
+
+/** Titles are compared without extension, punctuation or case, so "Amr Diab -
+ *  Tamally Maak.mp3" and "tamally maak" count as the same song. */
+function normalizeTitle(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/\.(mp3|m4a|wav|aac|ogg|opus|flac|wma|webm|mp4)$/i, '')
+    .replace(/[^a-z0-9\u0600-\u06FF]+/g, ' ')
+    .trim();
+}
+
+function findLibraryMatch(title) {
+  const wanted = normalizeTitle(title);
+  if (!wanted) return null;
+  let found = null;
+  musicFiles.forEach((item) => {
+    if (found) return;
+    if (normalizeTitle(item.title) === wanted || normalizeTitle(item.name) === wanted) found = item;
+  });
+  return found;
+}
+
+function musicById(id) {
+  return musicFiles.get(String(id)) || pendingMusic.get(String(id)) || null;
+}
+
+/** Moves a phone-picked song into the shared library for every room. */
+function promoteToLibrary(id, addedBy, addedByName) {
+  const key = String(id || '');
+  if (!key) return null;
+  if (musicFiles.has(key)) return musicFiles.get(key);
+  const item = pendingMusic.get(key);
+  if (!item) return null;
+  pendingMusic.delete(key);
+  pendingMusicBytes -= item.size || 0;
+  if (addedBy) item.addedBy = addedBy;
+  if (addedByName) item.addedByName = addedByName;
+  if (!item.addedAt) item.addedAt = Date.now();
+  musicFiles.set(key, item);
+  storedMusicBytes += item.size || 0;
+  trimStoredMusic();
+  saveMusicIndex();
+  return item;
+}
+
+function trimPendingMusic() {
+  while (pendingMusic.size > MAX_PENDING_MUSIC_FILES) {
+    const first = pendingMusic.keys().next();
+    if (first.done) break;
+    const item = pendingMusic.get(first.value);
+    pendingMusic.delete(first.value);
+    if (item) {
+      pendingMusicBytes -= item.size || 0;
+      try { fs.unlinkSync(item.file); } catch (_) { /* already gone */ }
+    }
+  }
+}
+
+function trimStoredMusic() {
+  while (musicFiles.size > MAX_MUSIC_FILES || storedMusicBytes > MAX_STORED_MUSIC_BYTES) {
+    let oldestId = null;
+    let oldestAt = Infinity;
+    musicFiles.forEach((item, id) => {
+      const at = item.addedAt || 0;
+      if (at < oldestAt) { oldestAt = at; oldestId = id; }
+    });
+    if (!oldestId) break;
+    removeMusicItem(oldestId);
+  }
+}
+
+loadMusicIndex();
 
 function uploadAllowed(ip) {
   const key = String(ip || 'unknown');
@@ -171,6 +442,8 @@ app.get('/username-available', async (req, res) => {
 
 
 app.post('/api/room-music', upload.single('file'), (req, res) => {
+  // The app runs on its own origin, so the browser needs CORS on the library.
+  res.set('Access-Control-Allow-Origin', '*');
   if (!req.file) return res.status(400).json({ error: 'Audio file is required' });
   if (!uploadAllowed(req.ip)) {
     return res.status(429).json({ error: 'too many uploads, try later' });
@@ -182,31 +455,105 @@ app.post('/api/room-music', upload.single('file'), (req, res) => {
   }
 
   const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  musicFiles.set(id, {
-    buffer: req.file.buffer,
+  const file = path.join(MUSIC_DIR, id);
+  try {
+    fs.mkdirSync(MUSIC_DIR, { recursive: true });
+    fs.writeFileSync(file, req.file.buffer);
+  } catch (error) {
+    return res.status(500).json({ error: 'could not store the file' });
+  }
+  const item = {
+    id,
+    file,
+    size: req.file.buffer.length,
     contentType: String(req.file.mimetype),
-    name: String(req.file.originalname || 'music').slice(0, 80)
-  });
-  storedMusicBytes += req.file.buffer.length;
-  trimStoredMusic();
+    name: String(req.file.originalname || 'music').slice(0, 120),
+    title: String((req.body && req.body.title) || req.file.originalname || 'music').slice(0, 120),
+    addedBy: String((req.body && req.body.addedBy) || '').slice(0, 80),
+    addedByName: String((req.body && req.body.addedByName) || '').slice(0, 60),
+    addedAt: Date.now()
+  };
+  // The cover: from the file itself when it carries one, otherwise looked up
+  // by title in the background.
+  const embedded = findEmbeddedImage(req.file.buffer);
+  if (embedded) {
+    try {
+      item.artFile = path.join(MUSIC_DIR, `${id}.art`);
+      item.artType = embedded.type;
+      fs.writeFileSync(item.artFile, embedded.data);
+    } catch (_) {
+      // The song still plays without a cover.
+    }
+  } else {
+    lookupRemoteArtwork(item);
+  }
+  // Picking a song from a phone does not put it in the shared library: it is
+  // held here until the host or the co-host adopts it.
+  pendingMusic.set(id, item);
+  pendingMusicBytes += item.size;
+  trimPendingMusic();
 
   const baseUrl = process.env.PUBLIC_SERVER_URL || `${req.protocol}://${req.get('host')}`;
-  res.json({
-    id,
-    name: req.file.originalname,
-    url: `${baseUrl}/room-music/${id}`
-  });
+  const view = musicItemView(item);
+  view.url = `${baseUrl}/room-music/${id}`;
+  view.pending = true;
+  res.json(view);
+});
+
+// The whole shared library, newest first: every room reads the same list.
+app.get('/api/music-library', (req, res) => {
+  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Cache-Control', 'no-store');
+  res.json({ tracks: musicLibraryList() });
+});
+
+// The cover of one track, stored beside the song.
+app.get('/room-music/:id/art', (req, res) => {
+  const music = musicById(req.params.id);
+  if (!music || !music.artFile || !fs.existsSync(music.artFile)) {
+    return res.status(404).end();
+  }
+  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Cache-Control', 'public, max-age=86400');
+  res.type(music.artType || 'image/jpeg');
+  fs.createReadStream(music.artFile).pipe(res);
 });
 
 app.get('/room-music/:id', (req, res) => {
-  const music = musicFiles.get(req.params.id);
-  if (!music) return res.status(404).send('Music file not found');
+  const music = musicById(req.params.id);
+  if (!music || !music.file || !fs.existsSync(music.file)) {
+    return res.status(404).send('Music file not found');
+  }
   const safeType = MUSIC_MIME.test(music.contentType) ? music.contentType : 'application/octet-stream';
+  // The web player fetches the file from another origin, so it needs CORS and
+  // the range headers exposed, otherwise seeking and playback fail silently.
+  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
+  const total = fs.statSync(music.file).size;
   res.set('Content-Type', safeType);
   res.set('X-Content-Type-Options', 'nosniff');
   res.set('Content-Disposition', `inline; filename="${music.name.replace(/[^a-zA-Z0-9._-]/g, '_')}"`);
   res.set('Accept-Ranges', 'bytes');
-  res.send(music.buffer);
+  // Ranges are what let a phone seek and stay with the rest of the room.
+  const range = req.headers.range;
+  if (range) {
+    const match = /bytes=(\d*)-(\d*)/.exec(String(range));
+    let start = match && match[1] ? parseInt(match[1], 10) : 0;
+    let end = match && match[2] ? parseInt(match[2], 10) : total - 1;
+    if (!Number.isFinite(start) || start < 0) start = 0;
+    if (!Number.isFinite(end) || end >= total) end = total - 1;
+    if (end < start) {
+      res.status(416).set('Content-Range', `bytes */${total}`).end();
+      return;
+    }
+    res.status(206);
+    res.set('Content-Range', `bytes ${start}-${end}/${total}`);
+    res.set('Content-Length', String(end - start + 1));
+    fs.createReadStream(music.file, { start, end }).pipe(res);
+    return;
+  }
+  res.set('Content-Length', String(total));
+  fs.createReadStream(music.file).pipe(res);
 });
 
 const rooms = {};
@@ -228,7 +575,11 @@ function voiceRoomSnapshot(room) {
     gameType: room.gameType,
     maxMembers: room.maxMembers,
     isPublic: room.isPublic,
+    coHost: room.coHost || null,
+    musicEnabled: room.musicEnabled === true,
     music: room.music || null,
+    musicQueue: room.musicQueue || [],
+    musicVolume: typeof room.musicVolume === 'number' ? room.musicVolume : 0.8,
     members: room.members,
     seats: room.seats || [],
     lockedSeats: room.lockedSeats || []
@@ -390,6 +741,10 @@ io.on('connection', (socket) => {
       maxMembers: Math.min(Math.max(Number(data.maxMembers) || 2, 2), 10),
       isPublic: data.isPublic !== false,
       music: null,
+      musicQueue: [],
+      musicVolume: 0.8,
+      coHost: null,
+      musicEnabled: false,
       seats: new Array(8).fill(null),
       lockedSeats: new Array(8).fill(false),
       host: socket.id,
@@ -399,6 +754,7 @@ io.on('connection', (socket) => {
         playerId: socket.playerId,
         name: String(data.playerName || 'Guest').trim().slice(0, 30),
         isHost: true,
+        isCoHost: false,
         isMuted: false,
         isSpeaking: false
       }]
@@ -445,6 +801,7 @@ io.on('connection', (socket) => {
         .slice(0, 30);
       existing.isSpeaking = false;
       if (wasHost) room.host = socket.id;
+      if (existing.isCoHost) room.coHost = socket.id;
       if (room.seats) {
         room.seats = room.seats.map((s) => (s === oldSocketId ? socket.id : s));
       }
@@ -469,6 +826,7 @@ io.on('connection', (socket) => {
       playerId: socket.playerId,
       name: String(data.playerName || 'Guest').trim().slice(0, 30),
       isHost: false,
+      isCoHost: false,
       isMuted: false,
       isSpeaking: false
     };
@@ -505,6 +863,34 @@ io.on('connection', (socket) => {
     });
   });
 
+  // The open-room list on the Voice Rooms tab: every public room with its
+  // name, who is in it and how many seats are taken. Passwords never leave the
+  // server, only whether the room has one.
+  let lastRoomListAt = 0;
+  socket.on('listVoiceRooms', () => {
+    const now = Date.now();
+    if (now - lastRoomListAt < 1000) return;
+    lastRoomListAt = now;
+    const list = Object.values(voiceRooms)
+      .filter((room) => room && room.isPublic !== false && room.members.length > 0)
+      .map((room) => {
+        const host = room.members.find((m) => m.isHost) || room.members[0];
+        return {
+          roomCode: room.roomCode,
+          roomName: room.roomName,
+          gameType: room.gameType,
+          memberCount: room.members.length,
+          maxMembers: room.maxMembers,
+          hasPassword: !!room.password,
+          hostName: host ? host.name : '',
+          memberNames: room.members.slice(0, 4).map((m) => m.name)
+        };
+      })
+      .sort((a, b) => b.memberCount - a.memberCount)
+      .slice(0, 50);
+    socket.emit('voiceRoomList', list);
+  });
+
   socket.on('voiceRoomAction', (data = {}) => {
     const roomCode = String(data.roomCode || '').trim();
     const room = voiceRooms[roomCode];
@@ -519,14 +905,21 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'transferHost') {
-      if (room.host !== socket.id) {
-        return socket.emit('voiceRoomError', 'المالك الحالي فقط يستطيع نقل الملكية');
+      if (room.host !== socket.id && member.isCoHost !== true) {
+        return socket.emit('voiceRoomError', 'المالك أو المساعد فقط يستطيع نقل الملكية');
       }
       const nextHost = room.members.find(item => item.id === String(data.memberId || ''));
       if (!nextHost) return;
+      if (nextHost.id === socket.id && room.host !== socket.id) {
+        return socket.emit('voiceRoomError', 'المساعد لا يستطيع نقل الملكية لنفسه');
+      }
       const prevHostId = room.host;
       room.members.forEach(item => { item.isHost = item.id === nextHost.id; });
       room.host = nextHost.id;
+      if (room.coHost === nextHost.id) {
+        room.coHost = null;
+        nextHost.isCoHost = false;
+      }
       if (room.seats) {
         room.seats = room.seats.map((s) => (s === nextHost.id ? null : s));
         const freeSeat = room.seats.findIndex(
@@ -539,7 +932,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'setMemberMuted') {
-      if (room.host !== socket.id) return;
+      if (room.host !== socket.id && member.isCoHost !== true) return;
       const mutedTarget = room.members.find(item => item.id === String(data.memberId || ''));
       if (!mutedTarget || mutedTarget.id === socket.id || mutedTarget.isHost) return;
       mutedTarget.isMuted = data.isMuted === true;
@@ -555,10 +948,11 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'kickMember') {
-      if (room.host !== socket.id) return;
+      if (room.host !== socket.id && member.isCoHost !== true) return;
       const kicked = room.members.find(item => item.id === String(data.memberId || ''));
       if (!kicked || kicked.id === socket.id || kicked.isHost) return;
       room.members = room.members.filter(item => item.id !== kicked.id);
+      if (room.coHost === kicked.id) room.coHost = null;
       if (room.seats) {
         room.seats = room.seats.map((s) => (s === kicked.id ? null : s));
       }
@@ -590,7 +984,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'lockSeat') {
-      if (room.host !== socket.id) return;
+      if (room.host !== socket.id && member.isCoHost !== true) return;
       const lockIndex = Number(data.seatIndex);
       if (!room.seats || !Number.isInteger(lockIndex) || lockIndex < 0 || lockIndex >= room.seats.length) return;
       room.lockedSeats[lockIndex] = data.locked === true;
@@ -601,9 +995,62 @@ io.on('connection', (socket) => {
       return;
     }
 
+    // The host names one member as co-host. The co-host holds the host's
+    // member-management powers but can never kick or remove the host, and
+    // only the host names or drops the co-host.
+    if (action === 'setCoHost') {
+      if (room.host !== socket.id && member.isCoHost !== true) {
+        return socket.emit('voiceRoomError', 'المالك أو المساعد فقط يستطيع اختيار المساعد');
+      }
+      const picked = room.members.find(item => item.id === String(data.memberId || ''));
+      if (!picked || picked.id === socket.id) return;
+      room.coHost = picked.id;
+      room.members.forEach(item => { item.isCoHost = item.id === picked.id; });
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
+    if (action === 'removeCoHost') {
+      if (room.host !== socket.id && member.isCoHost !== true) return;
+      room.coHost = null;
+      room.members.forEach(item => { item.isCoHost = false; });
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
+    // Music stays off until the host switches it on from the room menu; only
+    // then can the host or the co-host control playback.
+    if (action === 'setMusicEnabled') {
+      if (room.host !== socket.id) return;
+      room.musicEnabled = data.enabled === true;
+      if (!room.musicEnabled) {
+        room.music = null;
+        io.to(roomCode).emit('voiceRoomMusicChanged', null);
+      }
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
+    // The host widens or narrows the room while it is open, 2 to 8 seats.
+    // Never below the number already inside, so shrinking the limit throws
+    // nobody out; joins and the open-rooms list read the new cap at once.
+    if (action === 'setMaxMembers') {
+      if (room.host !== socket.id && member.isCoHost !== true) {
+        return socket.emit('voiceRoomError', 'المالك أو المساعد فقط يستطيع تغيير عدد الأعضاء');
+      }
+      const cap = Math.floor(Number(data.maxMembers));
+      if (!Number.isFinite(cap) || cap < 2 || cap > 8) return;
+      if (cap < room.members.length) {
+        return socket.emit('voiceRoomError', 'العدد الجديد أقل من الموجودين في الغرفة');
+      }
+      room.maxMembers = cap;
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
     if (action === 'changeRoomType') {
-      if (room.host !== socket.id) {
-        return socket.emit('voiceRoomError', 'المالك فقط يستطيع تغيير نوع الغرفة');
+      if (room.host !== socket.id && member.isCoHost !== true) {
+        return socket.emit('voiceRoomError', 'المالك أو المساعد فقط يستطيع تغيير نوع الغرفة');
       }
       room.roomType = String(data.roomType || room.roomType);
       io.to(roomCode).emit('voiceRoomRoomTypeChanged', {
@@ -632,8 +1079,18 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'musicChanged') {
-      if (room.host !== socket.id) {
-        return socket.emit('voiceRoomError', 'المضيف فقط يستطيع التحكم في موسيقى الغرفة');
+      const canPlayMusic = room.musicEnabled === true &&
+        (room.host === socket.id || member.isCoHost === true);
+      if (!canPlayMusic) {
+        return socket.emit('voiceRoomError', 'الموسيقى مقفلة، المضيف لم يفعّلها بعد');
+      }
+      const wantedTrack = data.track && typeof data.track === 'object' ? data.track : null;
+      const wantedId = wantedTrack ? String(wantedTrack.id || '') : '';
+      const waiting = wantedId
+        ? (room.musicQueue || []).find((item) => item.id === wantedId)
+        : null;
+      if (waiting && waiting.pending === true) {
+        return socket.emit('voiceRoomError', 'الأغنية لسه مستنية موافقة المالك أو المساعد');
       }
       room.music = {
         senderId: socket.id,
@@ -647,8 +1104,225 @@ io.on('connection', (socket) => {
       return;
     }
 
+    // ---- music: the library is shared, the queue belongs to the room.
+    // Anyone inside may add a track once the host has opened music; the order
+    // of the queue, the volume and taking a track away are the host's and the
+    // co-host's alone.
+    if (action === 'musicQueueAdd') {
+      if (room.musicEnabled !== true) {
+        return socket.emit('voiceRoomError', 'الموسيقى مقفلة، المضيف لم يفعّلها بعد');
+      }
+      const track = data.track && typeof data.track === 'object' ? data.track : null;
+      const trackId = String((track && track.id) || '').trim();
+      if (!track || !trackId) return;
+      if (!room.musicQueue) room.musicQueue = [];
+      if (room.musicQueue.length >= 100) {
+        return socket.emit('voiceRoomError', 'قائمة الأغاني مليانة');
+      }
+      const isController = room.host === socket.id || member.isCoHost === true;
+      const entry = {
+        id: trackId,
+        title: String(track.title || track.name || 'Music').slice(0, 120),
+        name: String(track.name || track.title || 'Music').slice(0, 120),
+        url: String(track.url || '').slice(0, 500),
+        art: String(track.art || track.artRemote || '').slice(0, 500),
+        addedBy: member.uid || socket.id,
+        addedByName: member.name,
+        addedBySocket: socket.id,
+        fromDevice: track.fromDevice === true,
+        // The host's and the co-host's own songs play straight away; everybody
+        // else's wait for a check or a cross beside them in the live playlist.
+        pending: !isController,
+        queuedAt: Date.now()
+      };
+      room.musicQueue.push(entry);
+      if (isController && entry.fromDevice) {
+        const item = promoteToLibrary(entry.id, entry.addedBy, entry.addedByName);
+        entry.inLibrary = !!item;
+      }
+      io.to(roomCode).emit('voiceRoomMusicQueue', {
+        queue: room.musicQueue,
+        by: { id: socket.id, name: member.name },
+        added: entry
+      });
+      if (entry.pending) {
+        io.to(roomCode).emit('voiceRoomMusicPending', {
+          entry,
+          by: { id: socket.id, name: member.name }
+        });
+      }
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
+    // The check beside a waiting song: it plays in its turn from now on.
+    if (action === 'musicQueueApprove') {
+      if (room.host !== socket.id && member.isCoHost !== true) {
+        return socket.emit('voiceRoomError', 'الموافقة على الأغاني للمالك أو المساعد فقط');
+      }
+      const entryId = String(data.id || '');
+      const entry = (room.musicQueue || []).find((item) => item.id === entryId);
+      if (!entry) return;
+      entry.pending = false;
+      entry.approvedBy = member.name;
+      entry.approvedAt = Date.now();
+      io.to(roomCode).emit('voiceRoomMusicQueue', {
+        queue: room.musicQueue,
+        by: { id: socket.id, name: member.name },
+        approved: entry
+      });
+      emitVoiceRoomState(roomCode);
+      // The library check runs behind the scene, after the song is already
+      // playing: nobody, neither the host nor the uploader, waits for it.
+      const wanted = entry.title;
+      setTimeout(() => {
+        try {
+          if (findLibraryMatch(wanted)) return;
+          const offer = {
+            entryId: entry.id,
+            id: entry.id,
+            title: entry.title,
+            name: entry.name,
+            url: entry.url,
+            addedBy: entry.addedBy,
+            addedByName: entry.addedByName
+          };
+          [room.host, room.coHost].filter(Boolean).forEach((target) => {
+            io.to(target).emit('voiceRoomMusicLibraryOffer', offer);
+          });
+        } catch (_) { /* a failed search must never break the room */ }
+      }, 0);
+      return;
+    }
+
+    // The cross beside a waiting song: it goes, and its owner is told.
+    if (action === 'musicQueueReject') {
+      if (room.host !== socket.id && member.isCoHost !== true) {
+        return socket.emit('voiceRoomError', 'رفض الأغاني للمالك أو المساعد فقط');
+      }
+      const entryId = String(data.id || '');
+      const index = (room.musicQueue || []).findIndex((item) => item.id === entryId);
+      if (index < 0) return;
+      const [removed] = room.musicQueue.splice(index, 1);
+      io.to(roomCode).emit('voiceRoomMusicQueue', {
+        queue: room.musicQueue,
+        by: { id: socket.id, name: member.name },
+        removed
+      });
+      if (removed && removed.addedBySocket) {
+        io.to(removed.addedBySocket).emit('voiceRoomMusicRejected', {
+          id: removed.id,
+          title: removed.title,
+          by: member.name,
+          message: 'الأغنية اترفضت من المالك أو المساعد'
+        });
+      }
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
+    // The answer to the background search: add the song to the shared library
+    // for every room, or keep it in this room only.
+    if (action === 'musicLibraryAdopt') {
+      if (room.host !== socket.id && member.isCoHost !== true) {
+        return socket.emit('voiceRoomError', 'إضافة المكتبة للمالك أو المساعد فقط');
+      }
+      const entryId = String(data.id || '');
+      const entry = (room.musicQueue || []).find((item) => item.id === entryId) || null;
+      if (data.adopt !== true) {
+        if (entry) entry.inLibrary = false;
+        return;
+      }
+      const item = promoteToLibrary(entryId,
+        entry ? entry.addedBy : '',
+        entry ? entry.addedByName : '');
+      if (entry) entry.inLibrary = !!item;
+      if (item) {
+        io.emit('voiceRoomLibraryChanged', { added: musicItemView(item) });
+        io.to(roomCode).emit('voiceRoomMusicQueue', { queue: room.musicQueue });
+      }
+      return;
+    }
+
+    if (action === 'musicQueueRemove') {
+      if (room.host !== socket.id && member.isCoHost !== true) {
+        return socket.emit('voiceRoomError', 'ترتيب الأغاني والشيل للمالك أو المساعد فقط');
+      }
+      const index = Math.floor(Number(data.index));
+      if (!room.musicQueue || !Number.isFinite(index)) return;
+      if (index < 0 || index >= room.musicQueue.length) return;
+      const [removed] = room.musicQueue.splice(index, 1);
+      io.to(roomCode).emit('voiceRoomMusicQueue', {
+        queue: room.musicQueue,
+        by: { id: socket.id, name: member.name },
+        removed
+      });
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
+    if (action === 'musicQueueMove') {
+      if (room.host !== socket.id && member.isCoHost !== true) {
+        return socket.emit('voiceRoomError', 'ترتيب الأغاني والشيل للمالك أو المساعد فقط');
+      }
+      const from = Math.floor(Number(data.from));
+      const to = Math.floor(Number(data.to));
+      if (!room.musicQueue || !Number.isFinite(from) || !Number.isFinite(to)) return;
+      if (from < 0 || from >= room.musicQueue.length) return;
+      const target = Math.min(Math.max(to, 0), room.musicQueue.length - 1);
+      const [moved] = room.musicQueue.splice(from, 1);
+      room.musicQueue.splice(target, 0, moved);
+      io.to(roomCode).emit('voiceRoomMusicQueue', {
+        queue: room.musicQueue,
+        by: { id: socket.id, name: member.name }
+      });
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
+    if (action === 'musicVolume') {
+      if (room.host !== socket.id && member.isCoHost !== true) {
+        return socket.emit('voiceRoomError', 'الصوت للمالك أو المساعد فقط');
+      }
+      const volume = Number(data.volume);
+      if (!Number.isFinite(volume)) return;
+      room.musicVolume = Math.min(1, Math.max(0, volume));
+      io.to(roomCode).emit('voiceRoomMusicVolume', {
+        volume: room.musicVolume,
+        by: { id: socket.id, name: member.name }
+      });
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
+    // Taking a track out of the shared library, for every room at once.
+    if (action === 'musicLibraryRemove') {
+      if (room.host !== socket.id && member.isCoHost !== true) {
+        return socket.emit('voiceRoomError', 'شيل الأغاني من المكتبة للمالك أو المساعد فقط');
+      }
+      const trackId = String(data.id || '').trim();
+      if (!trackId) return;
+      if (!removeMusicItem(trackId)) return;
+      Object.keys(voiceRooms).forEach((code) => {
+        const other = voiceRooms[code];
+        if (!other || !Array.isArray(other.musicQueue)) return;
+        const kept = other.musicQueue.filter((entry) => entry.id !== trackId);
+        if (kept.length !== other.musicQueue.length) {
+          other.musicQueue = kept;
+          io.to(code).emit('voiceRoomMusicQueue', { queue: kept, removedId: trackId });
+          emitVoiceRoomState(code);
+        }
+        if (other.music && other.music.track && other.music.track.id === trackId) {
+          other.music = null;
+          io.to(code).emit('voiceRoomMusicChanged', null);
+        }
+      });
+      io.emit('voiceRoomLibraryChanged', { removedId: trackId });
+      return;
+    }
+
     if (action === 'prepareGame') {
-      if (room.host !== socket.id) return;
+      if (room.host !== socket.id && member.isCoHost !== true) return;
       const preparedGame = String(data.gameType || room.gameType || 'Quiz Game');
       room.gameType = preparedGame;
       room.preparedGame = {
@@ -664,8 +1338,8 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'launchGame') {
-      if (room.host !== socket.id) {
-        return socket.emit('voiceRoomError', 'المالك فقط يستطيع بدء اللعبة');
+      if (room.host !== socket.id && member.isCoHost !== true) {
+        return socket.emit('voiceRoomError', 'المالك أو المساعد فقط يستطيع بدء اللعبة');
       }
       room.gameType = String(data.gameType || room.gameType || 'Quiz Game');
       if (room.gameType === 'Quiz Game') {
@@ -721,7 +1395,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'musicRequestDecision') {
-      if (room.host !== socket.id) return;
+      if (room.host !== socket.id && member.isCoHost !== true) return;
       const requesterId = String(data.requesterId || '');
       if (requesterId) {
         io.to(requesterId).emit('voiceRoomMusicDecision', {
@@ -981,6 +1655,7 @@ function removeVoiceMember(socket, roomCode) {
   if (!room) return;
 
   room.members = room.members.filter(member => member.id !== socket.id);
+  if (room.coHost === socket.id) room.coHost = null;
   if (room.seats) {
     room.seats = room.seats.map((s) => (s === socket.id ? null : s));
   }
@@ -1008,9 +1683,18 @@ function removeVoiceMember(socket, roomCode) {
   }
 
   if (room.host === socket.id) {
-    const nextHost = room.members[Math.floor(Math.random() * room.members.length)];
+    // The co-host takes over; with no co-host the earliest joiner is next.
+    // Fixed order, so every client agrees on the new host.
+    const coHostMember = room.coHost
+      ? room.members.find((item) => item.id === room.coHost)
+      : null;
+    const nextHost = coHostMember || room.members[0];
     room.host = nextHost.id;
-    room.members.forEach(member => { member.isHost = member.id === nextHost.id; });
+    room.coHost = null;
+    room.members.forEach(member => {
+      member.isHost = member.id === nextHost.id;
+      member.isCoHost = false;
+    });
     if (room.seats) {
       room.seats = room.seats.map((s) => (s === nextHost.id ? null : s));
     }
@@ -1028,6 +1712,3 @@ server.listen(PORT, '0.0.0.0', () => {
 
 // للاختبارات: بتفتح السيرفر على بورت عشوائي وتقرا العنوان من هنا.
 module.exports = { app, server, io };
-
-
-
