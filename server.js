@@ -622,6 +622,22 @@ io.on('connection', (socket) => {
       return;
     }
 
+    if (action === 'prepareGame') {
+      if (room.host !== socket.id) return;
+      const preparedGame = String(data.gameType || room.gameType || 'Quiz Game');
+      room.gameType = preparedGame;
+      room.preparedGame = {
+        gameType: preparedGame,
+        maxPlayers: Number(data.maxPlayers) || room.maxMembers
+      };
+      io.to(roomCode).emit('voiceRoomGamePreparing', {
+        roomCode,
+        gameType: preparedGame,
+        maxPlayers: room.preparedGame.maxPlayers
+      });
+      return;
+    }
+
     if (action === 'launchGame') {
       if (room.host !== socket.id) {
         return socket.emit('voiceRoomError', 'المالك فقط يستطيع بدء اللعبة');
