@@ -320,6 +320,8 @@ app.get('/username-available', async (req, res) => {
 
 
 app.post('/api/room-music', upload.single('file'), (req, res) => {
+  // The app runs on its own origin, so the browser needs CORS on the library.
+  res.set('Access-Control-Allow-Origin', '*');
   if (!req.file) return res.status(400).json({ error: 'Audio file is required' });
   if (!uploadAllowed(req.ip)) {
     return res.status(429).json({ error: 'too many uploads, try later' });
@@ -364,6 +366,8 @@ app.post('/api/room-music', upload.single('file'), (req, res) => {
 
 // The whole shared library, newest first: every room reads the same list.
 app.get('/api/music-library', (req, res) => {
+  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Cache-Control', 'no-store');
   res.json({ tracks: musicLibraryList() });
 });
 
@@ -373,6 +377,10 @@ app.get('/room-music/:id', (req, res) => {
     return res.status(404).send('Music file not found');
   }
   const safeType = MUSIC_MIME.test(music.contentType) ? music.contentType : 'application/octet-stream';
+  // The web player fetches the file from another origin, so it needs CORS and
+  // the range headers exposed, otherwise seeking and playback fail silently.
+  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
   const total = fs.statSync(music.file).size;
   res.set('Content-Type', safeType);
   res.set('X-Content-Type-Options', 'nosniff');
