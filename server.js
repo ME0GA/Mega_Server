@@ -505,6 +505,34 @@ io.on('connection', (socket) => {
     });
   });
 
+  // The open-room list on the Voice Rooms tab: every public room with its
+  // name, who is in it and how many seats are taken. Passwords never leave the
+  // server, only whether the room has one.
+  let lastRoomListAt = 0;
+  socket.on('listVoiceRooms', () => {
+    const now = Date.now();
+    if (now - lastRoomListAt < 1000) return;
+    lastRoomListAt = now;
+    const list = Object.values(voiceRooms)
+      .filter((room) => room && room.isPublic !== false && room.members.length > 0)
+      .map((room) => {
+        const host = room.members.find((m) => m.isHost) || room.members[0];
+        return {
+          roomCode: room.roomCode,
+          roomName: room.roomName,
+          gameType: room.gameType,
+          memberCount: room.members.length,
+          maxMembers: room.maxMembers,
+          hasPassword: !!room.password,
+          hostName: host ? host.name : '',
+          memberNames: room.members.slice(0, 4).map((m) => m.name)
+        };
+      })
+      .sort((a, b) => b.memberCount - a.memberCount)
+      .slice(0, 50);
+    socket.emit('voiceRoomList', list);
+  });
+
   socket.on('voiceRoomAction', (data = {}) => {
     const roomCode = String(data.roomCode || '').trim();
     const room = voiceRooms[roomCode];
@@ -1028,6 +1056,3 @@ server.listen(PORT, '0.0.0.0', () => {
 
 // للاختبارات: بتفتح السيرفر على بورت عشوائي وتقرا العنوان من هنا.
 module.exports = { app, server, io };
-
-
-
