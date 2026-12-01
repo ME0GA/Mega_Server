@@ -3,6 +3,7 @@ const http = require('http');
 const { Server } = require('socket.io');
 const multer = require('multer');
 const createTileMatchOnline = require('./tileMatchOnline');
+const createUnoOnline = require('./unoOnline');
 const createChessOnline = require('./chessOnline');
 const createPartyGames = require('./partyGames');
 const { attachPush } = require('./push');
@@ -352,6 +353,9 @@ function endGame(roomCode) {
 
 const chessOnline = createChessOnline(io);
 const partyGames = createPartyGames(io);
+// UNO room state on the server. Step 1: it mirrors the Firestore room the client
+// still writes, and attach() registers nothing, so behaviour is unchanged.
+const unoOnline = createUnoOnline(io);
 const tileMatchOnline = createTileMatchOnline(io, {
   // Tile Match can be launched from a voice room or from a plain game room
   // (createRoom/startGame): both can ask for a rematch lobby.
@@ -371,6 +375,7 @@ const tileMatchOnline = createTileMatchOnline(io, {
 io.on('connection', (socket) => {
   console.log('⚡ Player connected:', socket.id);
   tileMatchOnline.attach(socket);
+  unoOnline.attach(socket);
   chessOnline.attach(socket);
   partyGames.attach(socket);
 
@@ -1028,6 +1033,7 @@ server.listen(PORT, '0.0.0.0', () => {
 
 // للاختبارات: بتفتح السيرفر على بورت عشوائي وتقرا العنوان من هنا.
 module.exports = { app, server, io };
+
 
 
 
