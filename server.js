@@ -228,6 +228,8 @@ function voiceRoomSnapshot(room) {
     gameType: room.gameType,
     maxMembers: room.maxMembers,
     isPublic: room.isPublic,
+    coHost: room.coHost || null,
+    musicEnabled: room.musicEnabled === true,
     music: room.music || null,
     members: room.members,
     seats: room.seats || [],
@@ -390,6 +392,8 @@ io.on('connection', (socket) => {
       maxMembers: Math.min(Math.max(Number(data.maxMembers) || 2, 2), 10),
       isPublic: data.isPublic !== false,
       music: null,
+      coHost: null,
+      musicEnabled: false,
       seats: new Array(8).fill(null),
       lockedSeats: new Array(8).fill(false),
       host: socket.id,
@@ -399,6 +403,7 @@ io.on('connection', (socket) => {
         playerId: socket.playerId,
         name: String(data.playerName || 'Guest').trim().slice(0, 30),
         isHost: true,
+        isCoHost: false,
         isMuted: false,
         isSpeaking: false
       }]
@@ -445,6 +450,7 @@ io.on('connection', (socket) => {
         .slice(0, 30);
       existing.isSpeaking = false;
       if (wasHost) room.host = socket.id;
+      if (existing.isCoHost) room.coHost = socket.id;
       if (room.seats) {
         room.seats = room.seats.map((s) => (s === oldSocketId ? socket.id : s));
       }
@@ -469,6 +475,7 @@ io.on('connection', (socket) => {
       playerId: socket.playerId,
       name: String(data.playerName || 'Guest').trim().slice(0, 30),
       isHost: false,
+      isCoHost: false,
       isMuted: false,
       isSpeaking: false
     };
@@ -555,6 +562,10 @@ io.on('connection', (socket) => {
       const prevHostId = room.host;
       room.members.forEach(item => { item.isHost = item.id === nextHost.id; });
       room.host = nextHost.id;
+      if (room.coHost === nextHost.id) {
+        room.coHost = null;
+        nextHost.isCoHost = false;
+      }
       if (room.seats) {
         room.seats = room.seats.map((s) => (s === nextHost.id ? null : s));
         const freeSeat = room.seats.findIndex(
@@ -567,7 +578,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'setMemberMuted') {
-      if (room.host !== socket.id) return;
+      if (room.host !== socket.id && member.isCoHost !== true) return;
       const mutedTarget = room.members.find(item => item.id === String(data.memberId || ''));
       if (!mutedTarget || mutedTarget.id === socket.id || mutedTarget.isHost) return;
       mutedTarget.isMuted = data.isMuted === true;
@@ -583,10 +594,11 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'kickMember') {
-      if (room.host !== socket.id) return;
+      if (room.host !== socket.id && member.isCoHost !== true) return;
       const kicked = room.members.find(item => item.id === String(data.memberId || ''));
       if (!kicked || kicked.id === socket.id || kicked.isHost) return;
       room.members = room.members.filter(item => item.id !== kicked.id);
+      if (room.coHost === kicked.id) room.coHost = null;
       if (room.seats) {
         room.seats = room.seats.map((s) => (s === kicked.id ? null : s));
       }
@@ -618,12 +630,48 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'lockSeat') {
-      if (room.host !== socket.id) return;
+      if (room.host !== socket.id && member.isCoHost !== true) return;
       const lockIndex = Number(data.seatIndex);
       if (!room.seats || !Number.isInteger(lockIndex) || lockIndex < 0 || lockIndex >= room.seats.length) return;
       room.lockedSeats[lockIndex] = data.locked === true;
       if (room.lockedSeats[lockIndex] && room.seats[lockIndex]) {
         room.seats[lockIndex] = null;
+      }
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
+    // The host names one member as co-host. The co-host holds the host's
+    // member-management powers but can never kick or remove the host, and
+    // only the host names or drops the co-host.
+    if (action === 'setCoHost') {
+      if (room.host !== socket.id) {
+        return socket.emit('voiceRoomError', 'المالك فقط يستطيع اختيار المساعد');
+      }
+      const picked = room.members.find(item => item.id === String(data.memberId || ''));
+      if (!picked || picked.id === socket.id) return;
+      room.coHost = picked.id;
+      room.members.forEach(item => { item.isCoHost = item.id === picked.id; });
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
+    if (action === 'removeCoHost') {
+      if (room.host !== socket.id) return;
+      room.coHost = null;
+      room.members.forEach(item => { item.isCoHost = false; });
+      emitVoiceRoomState(roomCode);
+      return;
+    }
+
+    // Music stays off until the host switches it on from the room menu; only
+    // then can the host or the co-host control playback.
+    if (action === 'setMusicEnabled') {
+      if (room.host !== socket.id) return;
+      room.musicEnabled = data.enabled === true;
+      if (!room.musicEnabled) {
+        room.music = null;
+        io.to(roomCode).emit('voiceRoomMusicChanged', null);
       }
       emitVoiceRoomState(roomCode);
       return;
@@ -677,8 +725,10 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'musicChanged') {
-      if (room.host !== socket.id) {
-        return socket.emit('voiceRoomError', 'المضيف فقط يستطيع التحكم في موسيقى الغرفة');
+      const canPlayMusic = room.musicEnabled === true &&
+        (room.host === socket.id || member.isCoHost === true);
+      if (!canPlayMusic) {
+        return socket.emit('voiceRoomError', 'الموسيقى مقفلة، المضيف لم يفعّلها بعد');
       }
       room.music = {
         senderId: socket.id,
@@ -1026,6 +1076,7 @@ function removeVoiceMember(socket, roomCode) {
   if (!room) return;
 
   room.members = room.members.filter(member => member.id !== socket.id);
+  if (room.coHost === socket.id) room.coHost = null;
   if (room.seats) {
     room.seats = room.seats.map((s) => (s === socket.id ? null : s));
   }
@@ -1053,9 +1104,18 @@ function removeVoiceMember(socket, roomCode) {
   }
 
   if (room.host === socket.id) {
-    const nextHost = room.members[Math.floor(Math.random() * room.members.length)];
+    // The co-host takes over; with no co-host the earliest joiner is next.
+    // Fixed order, so every client agrees on the new host.
+    const coHostMember = room.coHost
+      ? room.members.find((item) => item.id === room.coHost)
+      : null;
+    const nextHost = coHostMember || room.members[0];
     room.host = nextHost.id;
-    room.members.forEach(member => { member.isHost = member.id === nextHost.id; });
+    room.coHost = null;
+    room.members.forEach(member => {
+      member.isHost = member.id === nextHost.id;
+      member.isCoHost = false;
+    });
     if (room.seats) {
       room.seats = room.seats.map((s) => (s === nextHost.id ? null : s));
     }
