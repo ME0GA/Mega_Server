@@ -55,6 +55,7 @@ module.exports = function createPartyGames(io) {
       roomCode: code,
       gameId: g.id,
       players: g.players.map((p) => ({
+        id: p.id,
         name: p.name,
         uid: p.uid,
         color: p.color,
@@ -210,6 +211,7 @@ module.exports = function createPartyGames(io) {
       length: RACE_LENGTH,
       startsInMs: Math.max(0, g.startAt - Date.now()),
       players: g.players.map((p) => ({
+        id: p.id,
         name: p.name,
         uid: p.uid,
         color: p.color,
