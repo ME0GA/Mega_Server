@@ -85,6 +85,33 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     return out;
   }
 
+  /** The queue each side plays its boxes in. The server owns it so every
+   *  member of a side sees the same order on their own phone: a client may
+   *  propose one, the server checks it belongs to that side and relays it. */
+  function teamOrderOf(race) {
+    const out = {};
+    TEAM_IDS.forEach(id => { out[id] = ((race.teamOrder && race.teamOrder[id]) || []).slice(); });
+    return out;
+  }
+
+  function orderView(race) {
+    return { order: teamOrderOf(race), done: Array.from(race.doneOrder || []) };
+  }
+
+  function broadcastOrder(race) {
+    io.to(race.roomCode).emit('tileMatchOrder', { roomCode: race.roomCode, ...orderView(race) });
+  }
+
+  /** Takes a member who left the room out of his side's queue. */
+  function dropFromOrder(race, id) {
+    TEAM_IDS.forEach(t => {
+      if (race.teamOrder && race.teamOrder[t]) {
+        race.teamOrder[t] = race.teamOrder[t].filter(x => x !== id);
+      }
+    });
+    if (race.doneOrder) race.doneOrder.delete(id);
+  }
+
   // ----------------------------------------------------------------- lobby
 
   function lobbyView(lobby) {
@@ -270,6 +297,11 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       timers: []
     };
     race.timers.push(setTimeout(() => go(race), READY_TIMEOUT_MS));
+    race.teamOrder = {};
+    TEAM_IDS.forEach(id => {
+      race.teamOrder[id] = race.players.filter(p => p.team === id).map(p => p.id);
+    });
+    race.doneOrder = new Set();
     races.set(roomCode, race);
     return race;
   }
@@ -286,6 +318,7 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     race.status = 'racing';
     race.startAt = Date.now() + GO_DELAY_MS;
     io.to(race.roomCode).emit('tileMatchGo', {
+      ...orderView(race),
       roomCode: race.roomCode,
       seed: race.seed,
       durationSec: RACE_SECONDS,
@@ -350,6 +383,8 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     race.extraIds.delete(socket.id);
     const p = findPlayer(race, socket.id);
     if (!p) return;
+    dropFromOrder(race, p.id);
+    broadcastOrder(race);
     if (race.status === 'waiting') {
       race.players = race.players.filter(x => x !== p);
       io.to(race.roomCode).emit('tileMatchPlayerDone', { id: p.id, name: p.name, state: 'left', rank: 0, progress: p.progress });
@@ -385,6 +420,7 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
         return socket.emit('tileMatchError', { message: 'not in room' });
       }
       socket.emit('tileMatchInit', {
+        ...orderView(race),
         roomCode: race.roomCode,
         seed: race.seed,
         durationSec: RACE_SECONDS,
@@ -558,6 +594,85 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       checkEnd(race);
     });
 
+    // ---- shared team order: one queue per side, the same on every phone
+    socket.on('tileMatchOrderSet', (data = {}) => {
+      const race = raceOf(data);
+      if (!race || race.status !== 'racing') return;
+      const me = findPlayer(race, socket.id);
+      if (!me || !me.team) return;
+      const ids = Array.isArray(data.order) ? data.order.map(String) : [];
+      const mates = race.players.filter(p => p.team === me.team).map(p => p.id);
+      const seen = new Set();
+      const next = [];
+      ids.forEach(id => {
+        if (mates.indexOf(id) >= 0 && !seen.has(id)) { seen.add(id); next.push(id); }
+      });
+      // Nobody on the side can be dropped from his own queue by a client.
+      mates.forEach(id => { if (!seen.has(id)) next.push(id); });
+      race.teamOrder[me.team] = next;
+      broadcastOrder(race);
+    });
+
+    socket.on('tileMatchOrderBump', (data = {}) => {
+      const race = raceOf(data);
+      if (!race || race.status !== 'racing') return;
+      const me = findPlayer(race, socket.id);
+      if (!me || !me.team) return;
+      const target = findPlayer(race, String((data && data.targetId) || ''));
+      if (!target || target.team !== me.team) return;
+      const list = (race.teamOrder[me.team] || []).filter(x => x !== target.id);
+      list.push(target.id);
+      race.teamOrder[me.team] = list;
+      broadcastOrder(race);
+    });
+
+    socket.on('tileMatchOrderDone', (data = {}) => {
+      const race = raceOf(data);
+      if (!race || race.status !== 'racing') return;
+      const me = findPlayer(race, socket.id);
+      if (!me || !me.team) return;
+      const target = findPlayer(race, String((data && data.targetId) || socket.id));
+      if (!target || target.team !== me.team) return;
+      race.doneOrder.add(target.id);
+      const list = (race.teamOrder[me.team] || []).filter(x => x !== target.id);
+      list.push(target.id);
+      race.teamOrder[me.team] = list;
+      broadcastOrder(race);
+    });
+
+    // ---- a help handed to a teammate: relayed to the room, and a deposit in
+    //      an out teammate's box brings him back on the same board.
+    socket.on('tileMatchGift', (data = {}) => {
+      const race = raceOf(data);
+      if (!race || race.status !== 'racing') return;
+      const me = findPlayer(race, socket.id);
+      if (!me || me.state !== 'playing') return;
+      const to = findPlayer(race, String((data && data.toId) || ''));
+      if (!to || to.id === me.id) return;
+      const kind = String((data && data.kind) || 'help').slice(0, 16);
+      const amount = Math.max(0, Math.min(99, Math.floor(Number(data.amount) || 1)));
+      io.to(race.roomCode).emit('tileMatchGift', {
+        roomCode: race.roomCode,
+        fromId: me.id, fromName: me.name,
+        toId: to.id, toName: to.name,
+        team: me.team || '', kind, amount
+      });
+      // Only a box deposit resumes somebody, only his own side, and only
+      // while the race is still running.
+      if (kind === 'box' && to.state === 'lost' && to.team === me.team) {
+        to.state = 'playing';
+        if (!(to.progress >= 0 && to.progress < 1)) to.progress = 0;
+        io.to(race.roomCode).emit('tileMatchPlayerState', {
+          id: to.id, name: to.name, state: 'playing', team: to.team || '',
+          progress: to.progress, teamProgress: teamProgressOf(race)
+        });
+        io.to(race.roomCode).emit('tileMatchResume', {
+          roomCode: race.roomCode, id: to.id, name: to.name,
+          by: me.id, byName: me.name, team: to.team || ''
+        });
+      }
+    });
+
     socket.on('tileMatchWatch', (data = {}) => {
       const race = raceOf(data);
       if (!race) return;
@@ -588,6 +703,7 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     resetLobby,
     hasLobby,
     clampPlayers,
+    teamOrderOf,
     _races: races,
     _lobbies: lobbies,
     RACE_SECONDS,
@@ -596,4 +712,5 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     DEFAULT_PLAYERS
   };
 };
+
 
