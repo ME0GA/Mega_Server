@@ -23,7 +23,7 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
   // ---------------------------------------------------------------- helpers
 
   function publicPlayers(race) {
-    return race.players.map(p => ({ id: p.id, name: p.name, state: p.state }));
+    return race.players.map(p => ({ id: p.id, name: p.name, state: p.state, team: p.team || '' }));
   }
 
   function findPlayer(race, socketId) {
@@ -46,6 +46,45 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     return Math.min(MAX_PLAYERS, Math.max(MIN_PLAYERS, n));
   }
 
+  // ----------------------------------------------------------------- teams
+
+  /** The two sides a room is split into. Every race is side against side,
+   *  even when only two people are in the room. */
+  const TEAM_IDS = ['A', 'B'];
+
+  /** Splits a roster into the two teams by join order: seats alternate A, B,
+   *  A, B. The order is the join order, so a new arrival only ever fills the
+   *  shorter side instead of moving somebody who is already seated. */
+  function assignTeams(players) {
+    (players || []).forEach((p, i) => {
+      p.team = TEAM_IDS[i % TEAM_IDS.length];
+    });
+    return players;
+  }
+
+  /** The team list the clients draw their HUD from: the side id and who is on
+   *  it, in join order. */
+  function teamsOf(players) {
+    return TEAM_IDS.map(id => ({
+      id,
+      players: (players || []).filter(p => p.team === id).map(p => p.id)
+    }));
+  }
+
+  /** How far each side is through the level: the average progress of its
+   *  members, so a side of two with one finished player and one at 40% reads
+   *  70%. A side with nobody on it reads 0. */
+  function teamProgressOf(race) {
+    const out = {};
+    TEAM_IDS.forEach(id => {
+      const members = race.players.filter(p => p.team === id);
+      out[id] = members.length
+        ? members.reduce((sum, p) => sum + (p.progress || 0), 0) / members.length
+        : 0;
+    });
+    return out;
+  }
+
   // ----------------------------------------------------------------- lobby
 
   function lobbyView(lobby) {
@@ -57,10 +96,12 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       canRematch: true,
       hostId: lobby.hostId,
       maxPlayers: lobby.maxPlayers,
+      teams: teamsOf(lobby.players),
       players: lobby.players.map(p => ({
         id: p.id,
         name: p.name,
         ready: p.ready === true,
+        team: p.team || '',
         isHost: p.id === lobby.hostId
       }))
     };
@@ -78,6 +119,7 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       name: cleanName(m.name),
       ready: m.id === hostId
     }));
+    assignTeams(list);
     const lobby = {
       roomCode,
       hostId: hostId || (list[0] && list[0].id) || '',
@@ -101,6 +143,7 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       name: cleanName(member.name),
       ready: lobby.status !== 'lobby'
     });
+    assignTeams(lobby.players);
     broadcastLobby(lobby);
     return lobby;
   }
@@ -131,6 +174,7 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       nextHost.ready = true;
       io.to(roomCode).emit('tileMatchNotice', { kind: 'host', id: nextHost.id, name: nextHost.name });
     }
+    assignTeams(lobby.players);
     broadcastLobby(lobby);
     return lobby;
   }
@@ -168,7 +212,8 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       roomCode,
       seed: race.seed,
       durationSec: RACE_SECONDS,
-      players: race.players.map(p => ({ id: p.id, name: p.name }))
+      teams: teamsOf(race.players),
+      players: race.players.map(p => ({ id: p.id, name: p.name, team: p.team || '' }))
     });
     broadcastLobby(lobby);
     go(race);
@@ -205,8 +250,12 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     const list = (members || []).map(m => ({
       id: m.id,
       playerId: m.playerId,
-      name: cleanName(m.name)
+      name: cleanName(m.name),
+      team: m.team || ''
     }));
+    // A race started straight from the voice room has no lobby roster behind
+    // it, so the sides are assigned here instead.
+    if (list.some(m => !m.team)) assignTeams(list);
     const race = {
       roomCode,
       seed: Math.floor(Math.random() * 2147483646) + 1,
@@ -263,7 +312,9 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
       }
     }
     io.to(race.roomCode).emit('tileMatchPlayerDone', {
-      id: player.id, name: player.name, state, rank: player.rank, progress: player.progress
+      id: player.id, name: player.name, state, rank: player.rank,
+      progress: player.progress, team: player.team || '',
+      teamProgress: teamProgressOf(race)
     });
   }
 
@@ -271,7 +322,8 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     const winners = race.players.filter(p => p.state === 'won').sort((a, b) => a.rank - b.rank);
     const rest = race.players.filter(p => p.state !== 'won').sort((a, b) => b.progress - a.progress);
     return [...winners, ...rest].map((p, i) => ({
-      id: p.id, name: p.name, rank: i + 1, progress: p.progress, state: p.state
+      id: p.id, name: p.name, rank: i + 1, progress: p.progress, state: p.state,
+      team: p.team || ''
     }));
   }
 
@@ -339,6 +391,8 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
         status: race.status,
         role,
         me: socket.id,
+        teams: teamsOf(race.players),
+        teamProgress: teamProgressOf(race),
         players: publicPlayers(race),
         remainingSec: race.status === 'racing'
           ? Math.max(0, Math.round((race.startAt + RACE_SECONDS * 1000 - Date.now()) / 1000))
@@ -376,7 +430,10 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
           roomCode: lobby.roomCode,
           seed: race ? race.seed : 0,
           durationSec: RACE_SECONDS,
-          players: race ? race.players.map(p => ({ id: p.id, name: p.name })) : [],
+          teams: race ? teamsOf(race.players) : [],
+          players: race
+            ? race.players.map(p => ({ id: p.id, name: p.name, team: p.team || '' }))
+            : [],
           late: true
         });
       }
@@ -473,7 +530,12 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
         } catch (_) { /* ignore */ }
       }
       if (snap) me.snap = snap;
-      io.to(race.roomCode).emit('tileMatchProgress', { id: me.id, progress: me.progress });
+      io.to(race.roomCode).emit('tileMatchProgress', {
+        id: me.id,
+        progress: me.progress,
+        team: me.team || '',
+        teamProgress: teamProgressOf(race)
+      });
       if (snap) {
         race.watchers.forEach((target, watcherId) => {
           if (target === me.id) io.to(watcherId).emit('tileMatchSnap', { id: me.id, snap });
@@ -534,3 +596,4 @@ module.exports = function createTileMatchOnline(io, deps = {}) {
     DEFAULT_PLAYERS
   };
 };
+
