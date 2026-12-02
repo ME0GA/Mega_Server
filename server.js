@@ -43,6 +43,9 @@ const app = express();
 const server = http.createServer(app);
 app.set('trust proxy', 1);
 
+// Room codes are six digits: four is too easy to guess.
+const ROOM_CODE_LENGTH = 6;
+
 // Socket.IO listeners run unguarded: one malformed message used to throw an
 // uncaught error and take the whole server (and every live room) down with it.
 // These two handlers keep the process alive and leave a line in the log.
@@ -346,6 +349,27 @@ function trimStoredMusic() {
 
 loadMusicIndex();
 
+// Wrong room-code guesses: a per-IP cap so six digits stay worth having.
+const JOIN_FAIL_WINDOW_MS = 5 * 60 * 1000;
+const JOIN_FAIL_MAX = 8;
+const joinFails = new Map();
+function joinIpOf(socket) {
+  const fwd = socket.handshake.headers['x-forwarded-for'];
+  if (fwd) return String(fwd).split(',')[0].trim();
+  return socket.handshake.address || 'unknown';
+}
+function joinFailList(ip) {
+  const now = Date.now();
+  const list = (joinFails.get(ip) || []).filter((t) => now - t < JOIN_FAIL_WINDOW_MS);
+  joinFails.set(ip, list);
+  return list;
+}
+function joinFailBlocked(ip) {
+  return joinFailList(ip).length >= JOIN_FAIL_MAX;
+}
+function recordJoinFail(ip) {
+  joinFailList(ip).push(Date.now());
+}
 function uploadAllowed(ip) {
   const key = String(ip || 'unknown');
   const now = Date.now();
@@ -631,7 +655,9 @@ const sampleQuestions = [
 ];
 
 function generateRoomCode() {
-  return Math.floor(1000 + Math.random() * 9000).toString();
+  const min = 10 ** (ROOM_CODE_LENGTH - 1);
+  const max = 10 ** ROOM_CODE_LENGTH;
+  return Math.floor(min + Math.random() * (max - min)).toString();
 }
 
 // دالة إظهار النتيجة والانتقال للسؤال التالي
@@ -788,11 +814,19 @@ io.on('connection', (socket) => {
     if (socket.joinAttempts > 30) {
       return socket.emit('voiceRoomError', 'too many attempts, try again shortly');
     }
+    const joinIp = joinIpOf(socket);
+    if (joinFailBlocked(joinIp)) {
+      return socket.emit('voiceRoomError', 'too many wrong codes, try again later');
+    }
     const roomCode = String(data.roomCode || '').trim();
     const room = voiceRooms[roomCode];
-    if (!room) return socket.emit('voiceRoomError', 'الغرفة الصوتية غير موجودة');
+    if (!room) {
+    recordJoinFail(joinIp);
+    return socket.emit('voiceRoomError', 'الغرفة الصوتية غير موجودة');
+  }
     if (room.password !== String(data.password || '')) {
-      return socket.emit('voiceRoomError', 'كلمة مرور الغرفة غير صحيحة');
+    recordJoinFail(joinIp);
+    return socket.emit('voiceRoomError', 'كلمة مرور الغرفة غير صحيحة');
     }
     const uid = uidOf(socket);
     // A reload or a dropped connection comes back with the same uid: take the
