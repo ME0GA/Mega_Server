@@ -822,11 +822,11 @@ io.on('connection', (socket) => {
     const room = voiceRooms[roomCode];
     if (!room) {
     recordJoinFail(joinIp);
-    return socket.emit('voiceRoomError', 'voice room not found');
+    return socket.emit('voiceRoomError', 'الغرفة الصوتية غير موجودة');
   }
     if (room.password !== String(data.password || '')) {
     recordJoinFail(joinIp);
-    return socket.emit('voiceRoomError', 'wrong room password');
+    return socket.emit('voiceRoomError', 'كلمة مرور الغرفة غير صحيحة');
     }
     const uid = uidOf(socket);
     // A reload or a dropped connection comes back with the same uid: take the
