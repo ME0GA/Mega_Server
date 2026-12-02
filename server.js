@@ -11,6 +11,7 @@ const createChessOnline = require('./chessOnline');
 const createPartyGames = require('./partyGames');
 const { attachPush } = require('./push');
 const { attachIdentity, uidOf, getAdmin } = require('./identity');
+const { startAccountPurge } = require('./accountPurge');
 const { startUnoRoomSweep, sweepStatus } = require('./unoRoomSweep');
 
 // A refused game start must reach the player as a reason they can read: a
@@ -375,9 +376,12 @@ function containsBannedWord(text) {
 app.use(express.json({ limit: '1mb' }));
 
 // إعدادات CORS للسماح بالاتصال من Flutter Web
+const allowedOrigins = process.env.ALLOWED_ORIGINS
+  ? process.env.ALLOWED_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean)
+  : '*';
 const io = new Server(server, {
   cors: {
-    origin: "*",
+    origin: allowedOrigins,
     methods: ["GET", "POST"]
   }
 });
@@ -1714,6 +1718,9 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 Server running on port ${PORT}`);
   startUnoRoomSweep();
 });
+
+// حذف الحسابات اللي عدّت الـ14 يوم — بيشتغل بس لو FIREBASE_SERVICE_ACCOUNT موجود.
+if (process.env.DISABLE_ACCOUNT_PURGE === undefined) startAccountPurge(getAdmin);
 
 // للاختبارات: بتفتح السيرفر على بورت عشوائي وتقرا العنوان من هنا.
 module.exports = { app, server, io };
