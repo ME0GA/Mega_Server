@@ -3,6 +3,7 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto'); // KIVOO_SECFIX S9: secure room codes.
 const { Server } = require('socket.io');
 const multer = require('multer');
 const createTileMatchOnline = require('./tileMatchOnline');
@@ -10,7 +11,9 @@ const createUnoOnline = require('./unoOnline');
 const createChessOnline = require('./chessOnline');
 const createPartyGames = require('./partyGames');
 const { attachPush } = require('./push');
-const { attachIdentity, uidOf, getAdmin } = require('./identity');
+// KIVOO_SECFIX S6: isGuest + reverifySocket + refreshIdentity gate
+// privileged actions on the verified Firebase UID, not on socket.id.
+const { attachIdentity, uidOf, isGuest, reverifySocket, refreshIdentity, getAdmin } = require('./identity');
 const { startAccountPurge } = require('./accountPurge');
 const { startUnoRoomSweep, sweepStatus } = require('./unoRoomSweep');
 
@@ -43,8 +46,12 @@ const app = express();
 const server = http.createServer(app);
 app.set('trust proxy', 1);
 
-// Room codes are six digits: four is too easy to guess.
-const ROOM_CODE_LENGTH = 6;
+// KIVOO_SECFIX S9: room codes are 8 alphanumeric characters from a secure
+// random source — 6 digits (1M combinations) are brute-forceable by a bot.
+// Old 6-digit codes still join: lookups match the code string exactly, so
+// rooms created before this change keep working until they close.
+const ROOM_CODE_LENGTH = 8;
+const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
 
 // Socket.IO listeners run unguarded: one malformed message used to throw an
 // uncaught error and take the whole server (and every live room) down with it.
@@ -425,6 +432,24 @@ const io = new Server(server, {
 // هوية كل اتصال بتتحسم قبل أي معالج: توكن Firebase صحيح = مستخدم، غير كده ضيف.
 attachIdentity(io);
 
+// KIVOO_SECFIX S6: host authority comes from the verified Firebase UID.
+// Rooms keep `host` (socket.id) for seat/transfer mechanics, but every
+// authorization decision uses `hostUid` + this helper instead. A guest has
+// no uid, so guests can never be host. On reconnect the uid is the same
+// while socket.id changes, so host authority survives a dropped connection
+// (the old socket.id check lost it). Rooms are in-memory and `hostUid` is
+// always set at creation by the patched code; the socket.id fallback below
+// only covers rooms created before this patch lands and can be removed
+// after the next deploy.
+function isHostSocket(socket, room) {
+  if (!room || !socket) return false;
+  if (room.hostUid) {
+    const uid = uidOf(socket);
+    return uid !== '' && uid === room.hostUid;
+  }
+  return room.host === socket.id;
+}
+
 // إشعارات الخلفية: بتشتغل لما FIREBASE_SERVICE_ACCOUNT يكون موجود على Railway
 attachPush(app, io);
 
@@ -679,9 +704,15 @@ const sampleQuestions = [
 ];
 
 function generateRoomCode() {
-  const min = 10 ** (ROOM_CODE_LENGTH - 1);
-  const max = 10 ** ROOM_CODE_LENGTH;
-  return Math.floor(min + Math.random() * (max - min)).toString();
+  // KIVOO_SECFIX S9: crypto.randomBytes, not Math.random — the code must
+  // not be predictable from a previous code. Ambiguous characters (0/O,
+  // 1/l/I) are left out of the alphabet so codes stay readable when spoken.
+  const bytes = crypto.randomBytes(ROOM_CODE_LENGTH);
+  let code = '';
+  for (const byte of bytes) {
+    code += ROOM_CODE_ALPHABET[byte % ROOM_CODE_ALPHABET.length];
+  }
+  return code;
 }
 
 // دالة إظهار النتيجة والانتقال للسؤال التالي
@@ -779,6 +810,26 @@ const tileMatchOnline = createTileMatchOnline(io, {
 
 io.on('connection', (socket) => {
   console.log('⚡ Player connected:', socket.id);
+  // KIVOO_SECFIX S6: re-check the handshake token every 15 minutes while
+  // the socket stays connected. A revoked token demotes the socket to guest
+  // (identity.js); the client then reconnects with a fresh token (its
+  // socket service refreshes the token before every reconnect) and
+  // re-joins as the same uid, so hostUid authority survives the reconnect.
+  // 'identityRevoked' tells a listening client to reconnect right away;
+  // clients that do not listen yet just fail the next privileged action
+  // with the session-expired message instead.
+  socket.reverifyTimer = setInterval(() => {
+    reverifySocket(socket).then((ok) => {
+      if (!ok) socket.emit('identityRevoked');
+    }).catch(() => {});
+  }, 15 * 60 * 1000);
+  // KIVOO_SECFIX S6: the client sends its refreshed Firebase ID token here
+  // whenever Firebase rotates it, so the stored handshake token never goes
+  // stale mid-connection. (Client follow-up: emit this from the socket
+  // service on token refresh.)
+  socket.on('refreshToken', (data = {}) => {
+    refreshIdentity(socket, data && data.token).catch(() => {});
+  });
   tileMatchOnline.attach(socket);
   unoOnline.attach(socket);
   chessOnline.attach(socket);
@@ -789,7 +840,12 @@ io.on('connection', (socket) => {
   socket.playerId = playerId;
   socket.emit('your_player_id', { playerId: socket.playerId });
 
-  socket.on('createVoiceRoom', (data = {}) => {
+  socket.on('createVoiceRoom', async (data = {}) => {
+    // KIVOO_SECFIX S6: a guest (no verified token) cannot create a room or
+    // act as host. The token is re-checked here, not only at handshake.
+    if (isGuest(socket) || !(await reverifySocket(socket))) {
+      return socket.emit('voiceRoomError', 'سجل دخول أولاً لإنشاء غرفة');
+    }
     const roomCode = generateUniqueRoomCode();
     const room = {
       roomCode,
@@ -807,6 +863,7 @@ io.on('connection', (socket) => {
       seats: new Array(8).fill(null),
       lockedSeats: new Array(8).fill(false),
       host: socket.id,
+      hostUid: uidOf(socket),
       members: [{
         id: socket.id,
         uid: uidOf(socket),
@@ -958,11 +1015,18 @@ io.on('connection', (socket) => {
     socket.emit('voiceRoomList', list);
   });
 
-  socket.on('voiceRoomAction', (data = {}) => {
+  socket.on('voiceRoomAction', async (data = {}) => {
     const roomCode = String(data.roomCode || '').trim();
     const room = voiceRooms[roomCode];
     const member = room?.members.find(item => item.id === socket.id);
     if (!room || !member) return socket.emit('voiceRoomError', 'لست داخل هذه الغرفة');
+
+    // KIVOO_SECFIX S6: one re-check per action (cached for 5 minutes inside
+    // reverifySocket, so chatty actions do not each cost a Firebase call).
+    // A revoked/expired token demotes the socket to guest here; the host
+    // gates below then fail closed. Non-privileged actions (mic, seats)
+    // intentionally keep working without a fresh token.
+    await reverifySocket(socket);
 
     const action = data.action;
     if (action === 'toggleMic') {
@@ -972,17 +1036,18 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'transferHost') {
-      if (room.host !== socket.id && member.isCoHost !== true) {
+      if (!isHostSocket(socket, room) && member.isCoHost !== true) {
         return socket.emit('voiceRoomError', 'المالك أو المساعد فقط يستطيع نقل الملكية');
       }
       const nextHost = room.members.find(item => item.id === String(data.memberId || ''));
       if (!nextHost) return;
-      if (nextHost.id === socket.id && room.host !== socket.id) {
+      if (nextHost.id === socket.id && !isHostSocket(socket, room)) {
         return socket.emit('voiceRoomError', 'المساعد لا يستطيع نقل الملكية لنفسه');
       }
       const prevHostId = room.host;
       room.members.forEach(item => { item.isHost = item.id === nextHost.id; });
       room.host = nextHost.id;
+      room.hostUid = nextHost.uid || '';
       if (room.coHost === nextHost.id) {
         room.coHost = null;
         nextHost.isCoHost = false;
@@ -1015,7 +1080,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'kickMember') {
-      if (room.host !== socket.id && member.isCoHost !== true) return;
+      if (!isHostSocket(socket, room) && member.isCoHost !== true) return;
       const kicked = room.members.find(item => item.id === String(data.memberId || ''));
       if (!kicked || kicked.id === socket.id || kicked.isHost) return;
       room.members = room.members.filter(item => item.id !== kicked.id);
@@ -1066,8 +1131,10 @@ io.on('connection', (socket) => {
     // member-management powers but can never kick or remove the host, and
     // only the host names or drops the co-host.
     if (action === 'setCoHost') {
-      if (room.host !== socket.id && member.isCoHost !== true) {
-        return socket.emit('voiceRoomError', 'المالك أو المساعد فقط يستطيع اختيار المساعد');
+      // KIVOO_SECFIX S6: only the host names the co-host (see the comment
+      // above): a co-host cannot name another co-host.
+      if (!isHostSocket(socket, room)) {
+        return socket.emit('voiceRoomError', 'المالك فقط يستطيع اختيار المساعد');
       }
       const picked = room.members.find(item => item.id === String(data.memberId || ''));
       if (!picked || picked.id === socket.id) return;
@@ -1078,7 +1145,8 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'removeCoHost') {
-      if (room.host !== socket.id && member.isCoHost !== true) return;
+      // KIVOO_SECFIX S6: only the host drops the co-host, same as setCoHost.
+      if (!isHostSocket(socket, room)) return;
       room.coHost = null;
       room.members.forEach(item => { item.isCoHost = false; });
       emitVoiceRoomState(roomCode);
@@ -1405,13 +1473,15 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'launchGame') {
-      if (room.host !== socket.id && member.isCoHost !== true) {
+      if (!isHostSocket(socket, room) && member.isCoHost !== true) {
         return socket.emit('voiceRoomError', 'المالك أو المساعد فقط يستطيع بدء اللعبة');
       }
       room.gameType = String(data.gameType || room.gameType || 'Quiz Game');
       if (room.gameType === 'Quiz Game') {
         rooms[roomCode] = {
           host: room.host,
+          // KIVOO_SECFIX S6: the game room inherits the voice room's host.
+          hostUid: room.hostUid || '',
           gameType: room.gameType,
           maxPlayers: room.maxMembers,
           allowChat: true,
@@ -1496,17 +1566,28 @@ io.on('connection', (socket) => {
   });
 
   // 1. إنشاء غرفة
-  socket.on('createRoom', (data = {}) => {
+  socket.on('createRoom', async (data = {}) => {
+    // KIVOO_SECFIX S6: a guest (no verified token) cannot create a room or
+    // act as host. The token is re-checked here, not only at handshake.
+    if (isGuest(socket) || !(await reverifySocket(socket))) {
+      return socket.emit('error', 'سجل دخول أولاً لإنشاء غرفة');
+    }
     const roomCode = generateUniqueRoomCode();
     const playerName = data.playerName || 'Player 1';
 
     rooms[roomCode] = {
       host: socket.id,
+      hostUid: uidOf(socket),
       gameType: data.gameType || 'Default Game',
-      maxPlayers: data.maxPlayers || 4,
+      // KIVOO_SECFIX S6: clamp maxPlayers to the allowed values — the
+      // client used to choose it freely.
+      maxPlayers: Math.min(Math.max(Number(data.maxPlayers) || 4, 2), 8),
       allowChat: data.allowChat ?? true,
       allowMic: data.allowMic ?? false,
       isPublic: data.isPublic ?? true,
+      // KIVOO_SECFIX S9: optional game-room password, sent by the client
+      // (empty = open room); enforced in joinRoom below.
+      password: String(data.password || '').slice(0, 64),
       status: 'lobby',
       currentQuestionIndex: 0,
       answersCount: 0,
@@ -1543,6 +1624,12 @@ io.on('connection', (socket) => {
 
     if (!room) {
       return socket.emit('error', 'الغرفة غير موجودة!');
+    }
+
+    // KIVOO_SECFIX S9: locked game rooms need the password — same message
+    // as voice rooms, so the client can prompt for it.
+    if (room.password && room.password !== String(data.password || '')) {
+      return socket.emit('error', 'كلمة مرور الغرفة غير صحيحة');
     }
 
     if (room.players.length >= room.maxPlayers) {
@@ -1600,6 +1687,9 @@ io.on('connection', (socket) => {
       } else {
         if (room.host === socket.id) {
           room.host = room.players[0].id;
+          // KIVOO_SECFIX S6: host authority follows the UID, not the
+          // socket: the new host's uid becomes hostUid.
+          room.hostUid = room.players[0].uid || '';
           room.players[0].isHost = true;
           room.players[0].isReady = true;
         }
@@ -1609,13 +1699,19 @@ io.on('connection', (socket) => {
   });
 
   // 5. بدء اللعبة
-  socket.on('startGame', (data = {}) => {
+  socket.on('startGame', async (data = {}) => {
     const { roomCode } = data;
     const room = rooms[roomCode];
 
     if (!room) return;
 
-    if (room.host !== socket.id) {
+    // KIVOO_SECFIX S6: only the verified host (by UID) may start the game.
+    // The token is re-checked first: a revoked/expired token fails here
+    // even before the host check.
+    if (!(await reverifySocket(socket))) {
+      return socket.emit('error', 'انتهت صلاحية الجلسة، أعد الاتصال');
+    }
+    if (!isHostSocket(socket, room)) {
       return socket.emit('error', 'الهوست فقط هو من يستطيع بدء اللعبة!');
     }
 
@@ -1690,6 +1786,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
+    clearInterval(socket.reverifyTimer);
     chessOnline.disconnect(socket);
     partyGames.disconnect(socket);
     if (socket.playerId) usedPlayerIds.delete(socket.playerId);
@@ -1707,6 +1804,9 @@ io.on('connection', (socket) => {
         } else {
           if (room.host === socket.id) {
             room.host = room.players[0].id;
+            // KIVOO_SECFIX S6: host authority follows the UID (see the
+            // leave-room transfer above).
+            room.hostUid = room.players[0].uid || '';
             room.players[0].isHost = true;
             room.players[0].isReady = true;
           }
@@ -1757,6 +1857,8 @@ function removeVoiceMember(socket, roomCode) {
       : null;
     const nextHost = coHostMember || room.members[0];
     room.host = nextHost.id;
+    // KIVOO_SECFIX S6: host authority follows the UID (see createVoiceRoom).
+    room.hostUid = nextHost.uid || '';
     room.coHost = null;
     room.members.forEach(member => {
       member.isHost = member.id === nextHost.id;
