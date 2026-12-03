@@ -96,21 +96,36 @@ let storedMusicBytes = 0;
 function findEmbeddedImage(buf) {
   if (!buf || buf.length < 4096) return null;
   const limit = Math.min(buf.length, 8 * 1024 * 1024);
-  for (let i = 0; i < limit - 4; i++) {
-    if (buf[i] === 0xff && buf[i + 1] === 0xd8 && buf[i + 2] === 0xff) {
-      const end = buf.indexOf(Buffer.from([0xff, 0xd9]), i + 3);
+  // KIVOO_SECFIX sweep (speed): the old loop walked the first 8 MB byte
+  // by byte on every upload (~8M iterations on the event loop).
+  // indexOf jumps straight to the next signature, so a file with no
+  // cover costs one scan instead. Same matches, same order (earliest
+  // signature first), same size checks as before; candidates past the
+  // old loop's last index (limit - 5) are still ignored.
+  const jpegSig = Buffer.from([0xff, 0xd8, 0xff]);
+  const jpegEnd = Buffer.from([0xff, 0xd9]);
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  const head = buf.subarray(0, limit);
+  let pos = 0;
+  for (;;) {
+    const nextJpeg = head.indexOf(jpegSig, pos);
+    const nextPng = head.indexOf(pngSig, pos);
+    if (nextJpeg === -1 && nextPng === -1) return null;
+    const i = nextPng === -1 || (nextJpeg !== -1 && nextJpeg < nextPng) ? nextJpeg : nextPng;
+    if (i > limit - 5) return null;
+    if (i === nextJpeg) {
+      const end = buf.indexOf(jpegEnd, i + 3);
       if (end > i + 1000 && end - i < 6 * 1024 * 1024) {
         return { type: 'image/jpeg', data: buf.subarray(i, end + 2) };
       }
-    }
-    if (buf[i] === 0x89 && buf[i + 1] === 0x50 && buf[i + 2] === 0x4e && buf[i + 3] === 0x47) {
+    } else {
       const end = buf.indexOf(Buffer.from('IEND'), i);
       if (end > i + 1000 && end - i < 6 * 1024 * 1024) {
         return { type: 'image/png', data: buf.subarray(i, end + 8) };
       }
     }
+    pos = i + 1;
   }
-  return null;
 }
 
 // No cover inside the file: ask a free artwork service for one by title. Best
@@ -387,6 +402,38 @@ function uploadAllowed(ip) {
   return true;
 }
 
+// KIVOO_SECFIX sweep (speed): voiceRoomAction had no throttle — one
+// socket could fire actions at line rate and every action broadcasts
+// the full room state (members + the whole music queue). 30 actions
+// in a rolling 1s window is far above any human cadence (mic, seat,
+// music, chat). Same per-socket window style as joinVoiceRoom.
+const VOICE_ACTION_WINDOW_MS = 1000;
+const VOICE_ACTION_MAX = 30;
+function voiceActionAllowed(socket) {
+  const now = Date.now();
+  if (!socket.voiceActionWindowStart || now - socket.voiceActionWindowStart > VOICE_ACTION_WINDOW_MS) {
+    socket.voiceActionWindowStart = now;
+    socket.voiceActionAttempts = 0;
+  }
+  socket.voiceActionAttempts = (socket.voiceActionAttempts || 0) + 1;
+  return socket.voiceActionAttempts <= VOICE_ACTION_MAX;
+}
+
+// KIVOO_SECFIX sweep (speed): room creation had no cap — one socket
+// could mint unlimited rooms. 10 rooms a minute per socket is far
+// above legitimate use (a player opens one room at a time).
+const CREATE_ROOM_WINDOW_MS = 60 * 1000;
+const CREATE_ROOM_MAX = 10;
+function createRoomAllowed(socket) {
+  const now = Date.now();
+  if (!socket.createWindowStart || now - socket.createWindowStart > CREATE_ROOM_WINDOW_MS) {
+    socket.createWindowStart = now;
+    socket.createAttempts = 0;
+  }
+  socket.createAttempts = (socket.createAttempts || 0) + 1;
+  return socket.createAttempts <= CREATE_ROOM_MAX;
+}
+
 // نفس قائمة الكلمات الممنوعة اللي في التطبيق، والفلتر هنا كمان عشان أي رسالة
 // توصل للسيرفر تتفحص قبل ما تتبعت لغرفة كاملة.
 const BANNED_WORDS = [
@@ -519,13 +566,24 @@ function requireLiveSocket(req, res, next) {
   next();
 }
 
-app.post('/api/room-music', requireLiveSocket, upload.single('file'), (req, res) => {
+// KIVOO_SECFIX sweep (speed): the upload limit used to be checked
+// inside the handler, after multer had already buffered the whole
+// file in memory — a repeat uploader could push 25 MB files at line
+// rate and only get a 429 afterwards. Check before multer reads
+// the body. (The in-handler check is removed, so one upload costs
+// one hit, not two.)
+function requireUploadAllowed(req, res, next) {
+  if (!uploadAllowed(req.ip)) {
+    res.set('Access-Control-Allow-Origin', '*');
+    return res.status(429).json({ error: 'too many uploads, try later' });
+  }
+  next();
+}
+
+app.post('/api/room-music', requireLiveSocket, requireUploadAllowed, upload.single('file'), (req, res) => {
   // The app runs on its own origin, so the browser needs CORS on the library.
   res.set('Access-Control-Allow-Origin', '*');
   if (!req.file) return res.status(400).json({ error: 'Audio file is required' });
-  if (!uploadAllowed(req.ip)) {
-    return res.status(429).json({ error: 'too many uploads, try later' });
-  }
   // Only real audio: the file is served back from this origin, so an HTML or
   // SVG payload would run as a page here.
   if (!MUSIC_MIME.test(String(req.file.mimetype || ''))) {
@@ -789,9 +847,17 @@ function endGame(roomCode) {
 
 const chessOnline = createChessOnline(io);
 const partyGames = createPartyGames(io);
-// UNO room state on the server. Step 1: it mirrors the Firestore room the client
-// still writes, and attach() registers nothing, so behaviour is unchanged.
-const unoOnline = createUnoOnline(io);
+// UNO room state on the server. Step 2: the engine is authoritative —
+// server.js starts it from startGame / launchGame, leaves and disconnects
+// feed it, and attach() serves the client intents (unoSync / unoPlay /
+// unoDraw / unoLeave / unoReaction / unoRematch). A rematch sends the
+// game-room lobby back to 'lobby' through onRematch.
+const unoOnline = createUnoOnline(io, {
+  onRematch: (code) => {
+    const room = rooms[code];
+    if (room) room.status = 'lobby';
+  },
+});
 const tileMatchOnline = createTileMatchOnline(io, {
   // Tile Match can be launched from a voice room or from a plain game room
   // (createRoom/startGame): both can ask for a rematch lobby.
@@ -841,6 +907,10 @@ io.on('connection', (socket) => {
   socket.emit('your_player_id', { playerId: socket.playerId });
 
   socket.on('createVoiceRoom', async (data = {}) => {
+    // KIVOO_SECFIX sweep (speed): cap room creation per socket.
+    if (!createRoomAllowed(socket)) {
+      return socket.emit('voiceRoomError', 'too many rooms, try again shortly');
+    }
     // KIVOO_SECFIX S6: a guest (no verified token) cannot create a room or
     // act as host. The token is re-checked here, not only at handshake.
     if (isGuest(socket) || !(await reverifySocket(socket))) {
@@ -916,7 +986,7 @@ io.on('connection', (socket) => {
       ? room.members.find((item) => item.uid === uid)
       : null;
     if (existing) {
-      const wasHost = existing.isHost || room.host === existing.id;
+      const wasHost = existing.isHost || room.hostUid === existing.uid;
       const oldSocketId = existing.id;
       existing.id = socket.id;
       existing.playerId = socket.playerId;
@@ -924,7 +994,12 @@ io.on('connection', (socket) => {
         .trim()
         .slice(0, 30);
       existing.isSpeaking = false;
-      if (wasHost) room.host = socket.id;
+      if (wasHost) {
+        room.host = socket.id;
+        // KIVOO_SECFIX S6 sweep: the rejoined host's uid becomes
+        // hostUid, so the host gates keep working after reconnect.
+        room.hostUid = existing.uid || '';
+      }
       if (existing.isCoHost) room.coHost = socket.id;
       if (room.seats) {
         room.seats = room.seats.map((s) => (s === oldSocketId ? socket.id : s));
@@ -962,6 +1037,10 @@ io.on('connection', (socket) => {
     if (!room.members.some((item) => item.isHost)) {
       member.isHost = true;
       room.host = socket.id;
+      // KIVOO_SECFIX S6 sweep: the new host's uid becomes hostUid —
+      // without this every host gate below fails closed for them,
+      // because hostUid still pointed at the dead host.
+      room.hostUid = uid;
     }
     if (room.seats && !member.isHost) {
       const free = room.seats.findIndex(
@@ -1021,6 +1100,10 @@ io.on('connection', (socket) => {
     const member = room?.members.find(item => item.id === socket.id);
     if (!room || !member) return socket.emit('voiceRoomError', 'لست داخل هذه الغرفة');
 
+    // KIVOO_SECFIX sweep (speed): drop action floods before the token
+    // re-check and the full-room state broadcast below.
+    if (!voiceActionAllowed(socket)) return;
+
     // KIVOO_SECFIX S6: one re-check per action (cached for 5 minutes inside
     // reverifySocket, so chatty actions do not each cost a Firebase call).
     // A revoked/expired token demotes the socket to guest here; the host
@@ -1064,7 +1147,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'setMemberMuted') {
-      if (room.host !== socket.id && member.isCoHost !== true) return;
+      if (!isHostSocket(socket, room) && member.isCoHost !== true) return;
       const mutedTarget = room.members.find(item => item.id === String(data.memberId || ''));
       if (!mutedTarget || mutedTarget.id === socket.id || mutedTarget.isHost) return;
       mutedTarget.isMuted = data.isMuted === true;
@@ -1100,7 +1183,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'takeSeat') {
-      if (member.isHost || room.host === socket.id) return;
+      if (member.isHost || isHostSocket(socket, room)) return;
       const seatIndex = Number(data.seatIndex);
       if (!room.seats || !Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex >= room.seats.length) return;
       if (room.lockedSeats && room.lockedSeats[seatIndex]) {
@@ -1116,7 +1199,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'lockSeat') {
-      if (room.host !== socket.id && member.isCoHost !== true) return;
+      if (!isHostSocket(socket, room) && member.isCoHost !== true) return;
       const lockIndex = Number(data.seatIndex);
       if (!room.seats || !Number.isInteger(lockIndex) || lockIndex < 0 || lockIndex >= room.seats.length) return;
       room.lockedSeats[lockIndex] = data.locked === true;
@@ -1156,7 +1239,7 @@ io.on('connection', (socket) => {
     // Music stays off until the host switches it on from the room menu; only
     // then can the host or the co-host control playback.
     if (action === 'setMusicEnabled') {
-      if (room.host !== socket.id) return;
+      if (!isHostSocket(socket, room)) return;
       room.musicEnabled = data.enabled === true;
       if (!room.musicEnabled) {
         room.music = null;
@@ -1170,7 +1253,7 @@ io.on('connection', (socket) => {
     // Never below the number already inside, so shrinking the limit throws
     // nobody out; joins and the open-rooms list read the new cap at once.
     if (action === 'setMaxMembers') {
-      if (room.host !== socket.id && member.isCoHost !== true) {
+      if (!isHostSocket(socket, room) && member.isCoHost !== true) {
         return socket.emit('voiceRoomError', 'المالك أو المساعد فقط يستطيع تغيير عدد الأعضاء');
       }
       const cap = Math.floor(Number(data.maxMembers));
@@ -1184,7 +1267,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'changeRoomType') {
-      if (room.host !== socket.id && member.isCoHost !== true) {
+      if (!isHostSocket(socket, room) && member.isCoHost !== true) {
         return socket.emit('voiceRoomError', 'المالك أو المساعد فقط يستطيع تغيير نوع الغرفة');
       }
       room.roomType = String(data.roomType || room.roomType);
@@ -1215,7 +1298,7 @@ io.on('connection', (socket) => {
 
     if (action === 'musicChanged') {
       const canPlayMusic = room.musicEnabled === true &&
-        (room.host === socket.id || member.isCoHost === true);
+        (isHostSocket(socket, room) || member.isCoHost === true);
       if (!canPlayMusic) {
         return socket.emit('voiceRoomError', 'الموسيقى مقفلة، المضيف لم يفعّلها بعد');
       }
@@ -1254,7 +1337,7 @@ io.on('connection', (socket) => {
       if (room.musicQueue.length >= 100) {
         return socket.emit('voiceRoomError', 'قائمة الأغاني مليانة');
       }
-      const isController = room.host === socket.id || member.isCoHost === true;
+      const isController = isHostSocket(socket, room) || member.isCoHost === true;
       const entry = {
         id: trackId,
         title: String(track.title || track.name || 'Music').slice(0, 120),
@@ -1292,7 +1375,7 @@ io.on('connection', (socket) => {
 
     // The check beside a waiting song: it plays in its turn from now on.
     if (action === 'musicQueueApprove') {
-      if (room.host !== socket.id && member.isCoHost !== true) {
+      if (!isHostSocket(socket, room) && member.isCoHost !== true) {
         return socket.emit('voiceRoomError', 'الموافقة على الأغاني للمالك أو المساعد فقط');
       }
       const entryId = String(data.id || '');
@@ -1332,7 +1415,7 @@ io.on('connection', (socket) => {
 
     // The cross beside a waiting song: it goes, and its owner is told.
     if (action === 'musicQueueReject') {
-      if (room.host !== socket.id && member.isCoHost !== true) {
+      if (!isHostSocket(socket, room) && member.isCoHost !== true) {
         return socket.emit('voiceRoomError', 'رفض الأغاني للمالك أو المساعد فقط');
       }
       const entryId = String(data.id || '');
@@ -1359,7 +1442,7 @@ io.on('connection', (socket) => {
     // The answer to the background search: add the song to the shared library
     // for every room, or keep it in this room only.
     if (action === 'musicLibraryAdopt') {
-      if (room.host !== socket.id && member.isCoHost !== true) {
+      if (!isHostSocket(socket, room) && member.isCoHost !== true) {
         return socket.emit('voiceRoomError', 'إضافة المكتبة للمالك أو المساعد فقط');
       }
       const entryId = String(data.id || '');
@@ -1380,7 +1463,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'musicQueueRemove') {
-      if (room.host !== socket.id && member.isCoHost !== true) {
+      if (!isHostSocket(socket, room) && member.isCoHost !== true) {
         return socket.emit('voiceRoomError', 'ترتيب الأغاني والشيل للمالك أو المساعد فقط');
       }
       const index = Math.floor(Number(data.index));
@@ -1397,7 +1480,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'musicQueueMove') {
-      if (room.host !== socket.id && member.isCoHost !== true) {
+      if (!isHostSocket(socket, room) && member.isCoHost !== true) {
         return socket.emit('voiceRoomError', 'ترتيب الأغاني والشيل للمالك أو المساعد فقط');
       }
       const from = Math.floor(Number(data.from));
@@ -1416,7 +1499,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'musicVolume') {
-      if (room.host !== socket.id && member.isCoHost !== true) {
+      if (!isHostSocket(socket, room) && member.isCoHost !== true) {
         return socket.emit('voiceRoomError', 'الصوت للمالك أو المساعد فقط');
       }
       const volume = Number(data.volume);
@@ -1432,7 +1515,7 @@ io.on('connection', (socket) => {
 
     // Taking a track out of the shared library, for every room at once.
     if (action === 'musicLibraryRemove') {
-      if (room.host !== socket.id && member.isCoHost !== true) {
+      if (!isHostSocket(socket, room) && member.isCoHost !== true) {
         return socket.emit('voiceRoomError', 'شيل الأغاني من المكتبة للمالك أو المساعد فقط');
       }
       const trackId = String(data.id || '').trim();
@@ -1457,7 +1540,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'prepareGame') {
-      if (room.host !== socket.id && member.isCoHost !== true) return;
+      if (!isHostSocket(socket, room) && member.isCoHost !== true) return;
       const preparedGame = String(data.gameType || room.gameType || 'Quiz Game');
       room.gameType = preparedGame;
       room.preparedGame = {
@@ -1509,6 +1592,13 @@ io.on('connection', (socket) => {
       if ((room.gameType === 'Ludo' || room.gameType === 'Racing') && !partyGames.start(room.gameType, roomCode, room.members)) {
         return socket.emit('error', startRefused(room, 'needPlayers', 2, 4));
       }
+      // KIVOO_UNO_SERVER (S3): the server deals the UNO hands here, before
+      // voiceRoomGameStarted tells the clients to open the game. A refused
+      // start leaves no engine room behind.
+      if (room.gameType === 'UNO') {
+        const started = unoOnline.start(roomCode, room.members);
+        if (!started.ok) return socket.emit('error', startRefused(room, 'needPlayers', 2, 8));
+      }
       if (room.gameType === 'Tile Match') {
         tileMatchOnline.start(roomCode, room.members);
       }
@@ -1523,7 +1613,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'requestMusicUpload') {
-      if (room.host === socket.id) return;
+      if (isHostSocket(socket, room)) return;
       io.to(room.host).emit('voiceRoomMusicRequest', {
         requesterId: socket.id,
         requesterName: member.name
@@ -1532,7 +1622,7 @@ io.on('connection', (socket) => {
     }
 
     if (action === 'musicRequestDecision') {
-      if (room.host !== socket.id && member.isCoHost !== true) return;
+      if (!isHostSocket(socket, room) && member.isCoHost !== true) return;
       const requesterId = String(data.requesterId || '');
       if (requesterId) {
         io.to(requesterId).emit('voiceRoomMusicDecision', {
@@ -1567,6 +1657,10 @@ io.on('connection', (socket) => {
 
   // 1. إنشاء غرفة
   socket.on('createRoom', async (data = {}) => {
+    // KIVOO_SECFIX sweep (speed): cap room creation per socket.
+    if (!createRoomAllowed(socket)) {
+      return socket.emit('error', 'too many rooms, try again shortly');
+    }
     // KIVOO_SECFIX S6: a guest (no verified token) cannot create a room or
     // act as host. The token is re-checked here, not only at handshake.
     if (isGuest(socket) || !(await reverifySocket(socket))) {
@@ -1622,13 +1716,21 @@ io.on('connection', (socket) => {
     const { roomCode, playerName } = data;
     const room = rooms[roomCode];
 
+    // KIVOO_SECFIX sweep (speed): same wrong-code cap as voice rooms
+    // — the game-room password was guessable at line rate.
+    const joinIp = joinIpOf(socket);
+    if (joinFailBlocked(joinIp)) {
+      return socket.emit('error', 'too many wrong codes, try again later');
+    }
     if (!room) {
+      recordJoinFail(joinIp);
       return socket.emit('error', 'الغرفة غير موجودة!');
     }
 
     // KIVOO_SECFIX S9: locked game rooms need the password — same message
     // as voice rooms, so the client can prompt for it.
     if (room.password && room.password !== String(data.password || '')) {
+      recordJoinFail(joinIp);
       return socket.emit('error', 'كلمة مرور الغرفة غير صحيحة');
     }
 
@@ -1676,6 +1778,7 @@ io.on('connection', (socket) => {
     const { roomCode } = data;
     chessOnline.leave(roomCode, socket);
     partyGames.leave(roomCode, socket);
+    unoOnline.leaveRoom(socket, roomCode);
     const room = rooms[roomCode];
     if (room) {
       socket.leave(roomCode);
@@ -1738,6 +1841,16 @@ io.on('connection', (socket) => {
       return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
     }
 
+    // KIVOO_UNO_SERVER (S3): the server deals the UNO hands here, before
+    // gameStarted tells the clients to open the game. Without this branch
+    // UNO used to fall through to the quiz path below.
+    if (room.gameType === 'UNO') {
+      const started = unoOnline.start(roomCode, room.players);
+      if (!started.ok) return socket.emit('error', startRefused(room, 'needPlayers', 2, 8));
+      room.status = 'playing';
+      return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
+    }
+
     room.status = 'playing';
     room.currentQuestionIndex = 0;
     room.questions = [...sampleQuestions];
@@ -1789,6 +1902,7 @@ io.on('connection', (socket) => {
     clearInterval(socket.reverifyTimer);
     chessOnline.disconnect(socket);
     partyGames.disconnect(socket);
+    unoOnline.disconnect(socket);
     if (socket.playerId) usedPlayerIds.delete(socket.playerId);
     removeVoiceMember(socket, socket.voiceRoomCode);
     for (const code in rooms) {
