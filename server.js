@@ -482,7 +482,19 @@ app.get('/username-available', async (req, res) => {
 
 
 
-app.post('/api/room-music', upload.single('file'), (req, res) => {
+// Uploads are for people actually using the app: the client sends its live
+// socket id, and anything without a connected socket is refused before the
+// file is even read. (The header was sent before but never checked.)
+function requireLiveSocket(req, res, next) {
+  const sid = String(req.get('x-socket-id') || '');
+  if (!sid || !io.sockets.sockets.has(sid)) {
+    res.set('Access-Control-Allow-Origin', '*');
+    return res.status(403).json({ error: 'connect to the app first' });
+  }
+  next();
+}
+
+app.post('/api/room-music', requireLiveSocket, upload.single('file'), (req, res) => {
   // The app runs on its own origin, so the browser needs CORS on the library.
   res.set('Access-Control-Allow-Origin', '*');
   if (!req.file) return res.status(400).json({ error: 'Audio file is required' });
