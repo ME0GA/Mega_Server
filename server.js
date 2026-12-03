@@ -399,6 +399,18 @@ function containsBannedWord(text) {
 // قراءة JSON في جسم الطلب (يستخدمها مسار الإشعارات /api/push)
 app.use(express.json({ limit: '1mb' }));
 
+// CORS for the plain HTTP API (music upload, library, username check):
+// socket.io has its own CORS config but it never touches these routes, so a
+// browser client on kivoo-kivoo.web.app was blocked - every music upload died
+// on the preflight before it reached multer.
+app.use((req, res, next) => {
+  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+  res.set('Access-Control-Allow-Headers', 'Content-Type, x-socket-id');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
 // إعدادات CORS للسماح بالاتصال من Flutter Web
 const allowedOrigins = process.env.ALLOWED_ORIGINS
   ? process.env.ALLOWED_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean)
