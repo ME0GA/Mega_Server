@@ -1,5 +1,5 @@
 'use strict';
-// Server-authoritative Ludo, Racing (tap race), Domino and Jackaroo for Kivoo rooms.
+// Server-authoritative Ludo, Racing (tap race), Domino, Jackaroo, Tarneeb and Backgammon for Kivoo rooms.
 const { randomUUID, randomInt } = require('crypto');
 const STARTS = [0, 13, 26, 39];
 const SAFE = new Set([0, 8, 13, 21, 26, 34, 39, 47]);
@@ -14,6 +14,7 @@ module.exports = function createPartyGames(io) {
   const domino = new Map();
   const jackaroo = new Map();
   const tarneeb = new Map();
+  const backgammon = new Map();
 
   const pick = (p, i) => ({
     id: p.id,
@@ -1294,6 +1295,421 @@ module.exports = function createPartyGames(io) {
     tarneebEmit(code, g);
   }
 
+  // ---------- Backgammon ----------
+  // Standard 2-player Backgammon, server-authoritative. Points are stored
+  // 1..24 in [points] (index 0 = point 1). Seat 0 ("White") moves 24 -> 1
+  // (decreasing index); seat 1 ("Black") moves 1 -> 24 (increasing
+  // index). All checkers are public, so one [backgammonState] is
+  // broadcast to the whole room. No Crawford rule in v1; a single game
+  // per room (no multi-game match).
+  function backgammonInitialPoints() {
+    const pts = Array.from({ length: 24 }, () => ({ owner: null, count: 0 }));
+    const put = (idx, owner, count) => {
+      pts[idx] = { owner, count };
+    };
+    put(23, 0, 2);
+    put(12, 0, 5);
+    put(7, 0, 3);
+    put(5, 0, 5);
+    put(0, 1, 2);
+    put(11, 1, 5);
+    put(16, 1, 3);
+    put(18, 1, 5);
+    return pts;
+  }
+  // Die value needed to bear a checker off point [point] (1-based) exactly.
+  const backgammonBearNeed = (seat, point) =>
+    seat === 0 ? point : 25 - point;
+  // Is every checker of [seat] in the home board (or already borne off)?
+  function backgammonAllInHome(g, seat) {
+    let home = 0;
+    for (let i = 0; i < 24; i++) {
+      const inHome = seat === 0 ? i < 6 : i >= 18;
+      if (inHome && g.points[i].owner === seat) home += g.points[i].count;
+    }
+    return home + g.off[seat] === 15;
+  }
+  // The occupied point with the largest bear-off need (the "highest"
+  // point): the largest point number for seat 0, the smallest for seat 1.
+  function backgammonHighestPoint(g, seat) {
+    let best = -1;
+    let bestNeed = -1;
+    for (let i = 0; i < 24; i++) {
+      const p = g.points[i];
+      if (!p.owner || p.owner !== seat || p.count === 0) continue;
+      const need = backgammonBearNeed(seat, i + 1);
+      if (need > bestNeed) {
+        bestNeed = need;
+        best = i + 1;
+      }
+    }
+    return best;
+  }
+  // Every (from, to) move [seat] can make with one die value, ignoring
+  // the must-use-both / higher-die rule. [from] is 'bar' or a point
+  // number 1..24; [to] is a point number or 'off'.
+  function backgammonMovesForDie(g, seat, die) {
+    const out = [];
+    const pts = g.points;
+    if (g.bar[seat] > 0) {
+      const entry = seat === 0 ? 25 - die : die;
+      const t = pts[entry - 1];
+      if (!t.owner || t.owner === seat || t.count < 2)
+        out.push({ from: 'bar', to: entry, die });
+      return out;
+    }
+    const homeAll = backgammonAllInHome(g, seat);
+    const highest = homeAll ? backgammonHighestPoint(g, seat) : -1;
+    for (let i = 0; i < 24; i++) {
+      const p = pts[i];
+      if (!p.owner || p.owner !== seat || p.count === 0) continue;
+      const point = i + 1;
+      const dest = seat === 0 ? i - die : i + die;
+      if (dest >= 0 && dest < 24) {
+        const t = pts[dest];
+        if (!t.owner || t.owner === seat || t.count < 2)
+          out.push({ from: point, to: dest + 1, die });
+      } else if (homeAll) {
+        const need = backgammonBearNeed(seat, point);
+        if (need === die) out.push({ from: point, to: 'off', die });
+        else if (point === highest && die > need)
+          out.push({ from: point, to: 'off', die });
+      }
+    }
+    return out;
+  }
+  // Raw moves for every distinct remaining die (no ordering rule).
+  function backgammonRawMoves(g, seat) {
+    const out = [];
+    for (const d of [...new Set(g.remaining)])
+      out.push(...backgammonMovesForDie(g, seat, d));
+    return out;
+  }
+  function backgammonCloneBoard(g) {
+    return {
+      points: g.points.map((p) => ({ owner: p.owner, count: p.count })),
+      bar: [...g.bar],
+      off: [...g.off],
+    };
+  }
+  // Apply [mv] to a board-shaped object ({points, bar, off}); returns
+  // true when a blot was hit. Used on clones for look-ahead and on the
+  // live game for real moves.
+  function backgammonApplyMove(b, seat, mv) {
+    if (mv.from === 'bar') b.bar[seat]--;
+    else {
+      const p = b.points[mv.from - 1];
+      p.count--;
+      if (p.count === 0) p.owner = null;
+    }
+    if (mv.to === 'off') {
+      b.off[seat]++;
+      return false;
+    }
+    const t = b.points[mv.to - 1];
+    if (t.owner !== null && t.owner !== seat && t.count === 1) {
+      t.owner = seat;
+      t.count = 1;
+      b.bar[1 - seat]++;
+      return true;
+    }
+    t.owner = seat;
+    t.count++;
+    return false;
+  }
+  // Can [seat] play both dice (in either order) from this position?
+  function backgammonCanUseBoth(g, seat, d1, d2) {
+    for (const mv of backgammonMovesForDie(g, seat, d1)) {
+      const clone = backgammonCloneBoard(g);
+      backgammonApplyMove(clone, seat, mv);
+      if (backgammonMovesForDie(clone, seat, d2).length) return true;
+    }
+    for (const mv of backgammonMovesForDie(g, seat, d2)) {
+      const clone = backgammonCloneBoard(g);
+      backgammonApplyMove(clone, seat, mv);
+      if (backgammonMovesForDie(clone, seat, d1).length) return true;
+    }
+    return false;
+  }
+  // Legal moves honouring the ordering rules: both dice must be used when
+  // legally possible (a first move must leave the other die playable);
+  // when both cannot be used, only the higher die may be played.
+  function backgammonLegalMoves(g, seat) {
+    const rem = g.remaining;
+    if (!rem.length) return [];
+    const distinct = [...new Set(rem)];
+    if (distinct.length === 1) return backgammonMovesForDie(g, seat, distinct[0]);
+    const [d1, d2] = distinct;
+    if (!backgammonCanUseBoth(g, seat, d1, d2)) {
+      // Only one die can be played: it must be the higher one — unless
+      // the higher die has no move at all, then the lower one plays.
+      const hi = Math.max(d1, d2);
+      const hiMoves = backgammonMovesForDie(g, seat, hi);
+      if (hiMoves.length) return hiMoves;
+      return backgammonMovesForDie(g, seat, Math.min(d1, d2));
+    }
+    const out = [];
+    for (const d of distinct) {
+      const other = d === d1 ? d2 : d1;
+      for (const mv of backgammonMovesForDie(g, seat, d)) {
+        const clone = backgammonCloneBoard(g);
+        backgammonApplyMove(clone, seat, mv);
+        if (backgammonMovesForDie(clone, seat, other).length) out.push(mv);
+      }
+    }
+    return out;
+  }
+  function backgammonState(code, g) {
+    return {
+      roomCode: code,
+      gameId: g.id,
+      players: g.players.map((p) => ({
+        id: p.id,
+        name: p.name,
+        uid: p.uid,
+        color: p.color,
+        gone: p.gone,
+      })),
+      points: g.points,
+      bar: [...g.bar],
+      off: [...g.off],
+      turn: g.turn,
+      dice: [...g.dice],
+      remaining: [...g.remaining],
+      phase: g.phase,
+      cube: { value: g.cube.value, owner: g.cube.owner },
+      doublePending: g.doublePending,
+      hasRolled: g.hasRolled,
+      result: g.result,
+      lastEvent: g.lastEvent,
+      ply: g.ply,
+    };
+  }
+  const backgammonEmit = (code, g) =>
+    io.to(code).emit('backgammonState', backgammonState(code, g));
+  const backgammonErr = (socket, code) =>
+    socket.emit('backgammonError', { message: code, code });
+  function backgammonNext(g) {
+    g.turn = 1 - g.turn;
+    g.dice = [0, 0];
+    g.remaining = [];
+    g.hasRolled = false;
+    g.doublePending = -1;
+    g.ply++;
+  }
+  function backgammonFinish(code, g, winnerSeat, typeOverride) {
+    if (g.result) return;
+    const loser = 1 - winnerSeat;
+    let type = typeOverride || 'single';
+    let points = g.cube.value;
+    if (!typeOverride && g.off[loser] === 0) {
+      const inWinnerHome = g.points.some((p, i) => {
+        const inHome = winnerSeat === 0 ? i < 6 : i >= 18;
+        return inHome && p.owner === loser && p.count > 0;
+      });
+      if (g.bar[loser] > 0 || inWinnerHome) {
+        type = 'backgammon';
+        points = g.cube.value * 3;
+      } else {
+        type = 'gammon';
+        points = g.cube.value * 2;
+      }
+    }
+    g.result = {
+      winner: winnerSeat,
+      uid: g.players[winnerSeat].uid,
+      points,
+      type,
+    };
+    g.dice = [0, 0];
+    g.remaining = [];
+    backgammonEmit(code, g);
+    keep(backgammon, code, g);
+  }
+  function backgammonStart(code, players) {
+    code = String(code);
+    if (!Array.isArray(players) || players.length !== 2) return false;
+    const g = {
+      id: randomUUID(),
+      players: players.map((p, i) => pick(p, i)),
+      points: backgammonInitialPoints(),
+      bar: [0, 0],
+      off: [0, 0],
+      turn: 0,
+      dice: [0, 0],
+      remaining: [],
+      phase: 'opening',
+      cube: { value: 1, owner: -1 },
+      doublePending: -1,
+      hasRolled: false,
+      result: null,
+      ply: 0,
+      lastEvent: null,
+    };
+    backgammon.set(code, g);
+    backgammonOpeningRoll(code, g);
+    return true;
+  }
+  // Opening: each player rolls one die; the higher starts and plays the
+  // two rolled values as the first roll. Ties re-roll both dice.
+  function backgammonOpeningRoll(code, g) {
+    let a = 1 + randomInt(6);
+    let b = 1 + randomInt(6);
+    while (a === b) {
+      a = 1 + randomInt(6);
+      b = 1 + randomInt(6);
+    }
+    const starter = a > b ? 0 : 1;
+    g.turn = starter;
+    g.dice = [a, b];
+    g.remaining = [a, b];
+    g.hasRolled = true;
+    g.phase = 'playing';
+    g.lastEvent = { type: 'opening-roll', rolls: [a, b], seat: starter };
+    g.ply++;
+    backgammonEmit(code, g);
+  }
+  function backgammonRoll(code, g, socket) {
+    if (g.result) return;
+    const s = seat(g, socket);
+    if (s < 0 || s !== g.turn) return backgammonErr(socket, 'not-your-turn');
+    if (g.doublePending >= 0) return backgammonErr(socket, 'double-pending');
+    if (g.hasRolled) return backgammonErr(socket, 'already-rolled');
+    const d1 = 1 + randomInt(6);
+    const d2 = 1 + randomInt(6);
+    g.dice = [d1, d2];
+    g.remaining = d1 === d2 ? [d1, d1, d1, d1] : [d1, d2];
+    g.hasRolled = true;
+    g.ply++;
+    if (!backgammonLegalMoves(g, s).length) {
+      g.lastEvent = { type: 'no-move', seat: s, roll: [d1, d2] };
+      backgammonEmit(code, g);
+      const ply = g.ply;
+      const t = setTimeout(() => {
+        if (g.result || g.ply !== ply) return;
+        backgammonNext(g);
+        backgammonEmit(code, g);
+      }, 1200);
+      t.unref?.();
+      return;
+    }
+    g.lastEvent = { type: 'rolled', seat: s, roll: [d1, d2] };
+    backgammonEmit(code, g);
+  }
+  const backgammonSameMove = (m, from, to) => {
+    const fromOk =
+      m.from === 'bar' ? from === 'bar' : Number(from) === m.from;
+    const toOk = m.to === 'off' ? to === 'off' : Number(to) === m.to;
+    return fromOk && toOk;
+  };
+  // No legal move left with the remaining dice: the turn passes after a
+  // short beat so the client can show the no-move event.
+  function backgammonMaybeAutoPass(code, g) {
+    if (g.result || !g.remaining.length) return;
+    if (backgammonLegalMoves(g, g.turn).length) return;
+    g.lastEvent = { type: 'no-move', seat: g.turn };
+    backgammonEmit(code, g);
+    const ply = g.ply;
+    const t = setTimeout(() => {
+      if (g.result || g.ply !== ply) return;
+      backgammonNext(g);
+      backgammonEmit(code, g);
+    }, 1200);
+    t.unref?.();
+  }
+  function backgammonMove(code, g, socket, from, to) {
+    if (g.result) return;
+    const s = seat(g, socket);
+    if (s < 0 || s !== g.turn) return backgammonErr(socket, 'not-your-turn');
+    if (g.doublePending >= 0) return backgammonErr(socket, 'double-pending');
+    if (!g.hasRolled || !g.remaining.length)
+      return backgammonErr(socket, 'not-rolled');
+    if (g.bar[s] > 0 && from !== 'bar')
+      return backgammonErr(socket, 'must-enter-first');
+    const legal = backgammonLegalMoves(g, s);
+    const matches = legal.filter((m) => backgammonSameMove(m, from, to));
+    if (!matches.length) {
+      const raw = backgammonRawMoves(g, s).filter((m) =>
+        backgammonSameMove(m, from, to)
+      );
+      if (raw.length) {
+        const hi = Math.max(...g.remaining);
+        if (
+          raw.every((m) => m.die < hi) &&
+          legal.some((m) => m.die === hi)
+        )
+          return backgammonErr(socket, 'must-use-higher-die');
+      }
+      return backgammonErr(socket, 'illegal-move');
+    }
+    // The same (from, to) can be made with more than one die when bearing
+    // off with a larger die: spend the smallest die that works, so the
+    // larger one stays available for another move.
+    matches.sort((a, b) => a.die - b.die);
+    const mv = matches[0];
+    const captured = backgammonApplyMove(g, s, mv);
+    g.remaining.splice(g.remaining.indexOf(mv.die), 1);
+    g.ply++;
+    g.lastEvent = {
+      type: 'move',
+      seat: s,
+      from,
+      to,
+      die: mv.die,
+      captured,
+    };
+    if (g.off[s] === 15) return backgammonFinish(code, g, s);
+    if (!g.remaining.length) {
+      backgammonNext(g);
+      return backgammonEmit(code, g);
+    }
+    backgammonEmit(code, g);
+    backgammonMaybeAutoPass(code, g);
+  }
+  function backgammonDouble(code, g, socket) {
+    if (g.result) return;
+    const s = seat(g, socket);
+    if (s < 0 || s !== g.turn) return backgammonErr(socket, 'not-your-turn');
+    if (g.doublePending >= 0) return backgammonErr(socket, 'double-pending');
+    if (g.hasRolled) return backgammonErr(socket, 'no-double');
+    if (g.cube.value >= 64) return backgammonErr(socket, 'no-double');
+    if (g.cube.owner === s) return backgammonErr(socket, 'no-double');
+    g.doublePending = s;
+    g.ply++;
+    g.lastEvent = { type: 'double-offered', seat: s, value: g.cube.value * 2 };
+    backgammonEmit(code, g);
+  }
+  function backgammonDoubleResponse(code, g, socket, accept) {
+    if (g.result) return;
+    const s = seat(g, socket);
+    if (g.doublePending < 0)
+      return backgammonErr(socket, 'no-double-pending');
+    if (s < 0 || s === g.doublePending)
+      return backgammonErr(socket, 'not-your-turn');
+    const offerer = g.doublePending;
+    g.doublePending = -1;
+    g.ply++;
+    if (accept === true) {
+      g.cube = { value: g.cube.value * 2, owner: s };
+      g.lastEvent = { type: 'double-accepted', seat: s, value: g.cube.value };
+      backgammonEmit(code, g);
+    } else {
+      // Declining loses at the CURRENT cube value (not the doubled one).
+      g.lastEvent = { type: 'double-declined', seat: s };
+      backgammonFinish(code, g, offerer, 'declined-double');
+    }
+  }
+  function backgammonLeave(code, socket, reason) {
+    const g = backgammon.get(code);
+    if (!g || g.result) return;
+    const s = seat(g, socket);
+    if (s < 0 || g.players[s].gone) return;
+    g.players[s].gone = true;
+    g.lastEvent = { type: 'left', seat: s, reason };
+    g.ply++;
+    backgammonFinish(code, g, 1 - s, 'last-player');
+  }
+
   // ---------- wiring ----------
   function start(type, code, players) {
     if (type === 'Ludo') return ludoStart(code, players);
@@ -1301,6 +1717,7 @@ module.exports = function createPartyGames(io) {
     if (type === 'Domino') return dominoStart(code, players);
     if (type === 'Jackaroo') return jackarooStart(code, players);
     if (type === 'Tarneeb') return tarneebStart(code, players);
+    if (type === 'Backgammon') return backgammonStart(code, players);
     return true;
   }
   function attach(socket) {
@@ -1393,6 +1810,37 @@ module.exports = function createPartyGames(io) {
       if (g) tarneebPlay(code, g, socket, d.cardId);
     });
     socket.on('tarneebLeave', (d = {}) => tarneebLeave(String(d.roomCode || ''), socket, 'left'));
+    socket.on('backgammonSync', (d = {}) => {
+      const code = String(d.roomCode || '');
+      const g = backgammon.get(code);
+      if (!g) return;
+      const s = seat(g, socket);
+      if (s < 0) return;
+      g.players[s].id = socket.id;
+      socket.join(code);
+      socket.emit('backgammonState', backgammonState(code, g));
+    });
+    socket.on('backgammonRoll', (d = {}) => {
+      const code = String(d.roomCode || '');
+      const g = backgammon.get(code);
+      if (g) backgammonRoll(code, g, socket);
+    });
+    socket.on('backgammonMove', (d = {}) => {
+      const code = String(d.roomCode || '');
+      const g = backgammon.get(code);
+      if (g) backgammonMove(code, g, socket, d.from, d.to);
+    });
+    socket.on('backgammonDouble', (d = {}) => {
+      const code = String(d.roomCode || '');
+      const g = backgammon.get(code);
+      if (g) backgammonDouble(code, g, socket);
+    });
+    socket.on('backgammonDoubleResponse', (d = {}) => {
+      const code = String(d.roomCode || '');
+      const g = backgammon.get(code);
+      if (g) backgammonDoubleResponse(code, g, socket, d.accept);
+    });
+    socket.on('backgammonLeave', (d = {}) => backgammonLeave(String(d.roomCode || ''), socket, 'left'));
     socket.on('raceSync', (d = {}) => {
       const code = String(d.roomCode || '');
       const g = race.get(code);
@@ -1417,6 +1865,7 @@ module.exports = function createPartyGames(io) {
     dominoLeave(code, socket, 'left');
     jackarooLeave(code, socket, 'left');
     tarneebLeave(code, socket, 'left');
+    backgammonLeave(code, socket, 'left');
   }
   function disconnect(socket) {
     for (const [code, g] of ludo) {
@@ -1469,6 +1918,16 @@ module.exports = function createPartyGames(io) {
       }, 60000);
       t.unref?.();
     }
+    for (const [code, g] of backgammon) {
+      if (g.result) continue;
+      const s = seat(g, socket);
+      if (s < 0) continue;
+      const oldId = socket.id;
+      const t = setTimeout(() => {
+        if (!g.result && g.players[s].id === oldId) backgammonLeave(code, { id: oldId, identity: null }, 'disconnected');
+      }, 60000);
+      t.unref?.();
+    }
   }
-  return { start, attach, leave, disconnect, _ludo: ludo, _race: race, _domino: domino, _jackaroo: jackaroo, _tarneeb: tarneeb };
+  return { start, attach, leave, disconnect, _ludo: ludo, _race: race, _domino: domino, _jackaroo: jackaroo, _tarneeb: tarneeb, _backgammon: backgammon };
 };
