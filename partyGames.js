@@ -1,5 +1,5 @@
 'use strict';
-// Server-authoritative Ludo, Racing (tap race) and Domino for Kivoo rooms.
+// Server-authoritative Ludo, Racing (tap race), Domino and Jackaroo for Kivoo rooms.
 const { randomUUID, randomInt } = require('crypto');
 const STARTS = [0, 13, 26, 39];
 const SAFE = new Set([0, 8, 13, 21, 26, 34, 39, 47]);
@@ -12,6 +12,7 @@ module.exports = function createPartyGames(io) {
   const ludo = new Map();
   const race = new Map();
   const domino = new Map();
+  const jackaroo = new Map();
 
   const pick = (p, i) => ({
     id: p.id,
@@ -497,11 +498,424 @@ module.exports = function createPartyGames(io) {
     dominoEmit(code, g);
   }
 
+  // ---------- Jackaroo ----------
+  // Standard 4-player, 2-team Jackaroo (partners opposite: seats 0&2 vs
+  // 1&3). Shared 52-cell ring, starts at 0/13/26/39, 5-cell home stretch
+  // each, journey 56 (progress 0..50 ring, 51..55 home, 56 finished).
+  // Deck 54 (52 + 2 jokers), 4 cards each, redeal on empty hand. The
+  // server rolls the die (1-6) at the start of every turn; a 6 or 1 may
+  // bring a marble out of base and the card is still played. A=1/11,
+  // J swaps track marbles, Q=12, K=13 or bring out, Joker=15 or bring
+  // out. Landing on an opponent on the ring kills (never on safe start
+  // cells, never in the home stretch); bringing a marble out kills
+  // opponents on the start cell, the one exception to safe starts.
+  // Hands are private: state is built per player and emitted to each
+  // player's socket id individually, never broadcast with all hands.
+  const JACKAROO_HAND = 4;
+  const JACKAROO_STARTS = [0, 13, 26, 39];
+  const JACKAROO_SAFE = new Set([0, 13, 26, 39]);
+  function jackarooDeck() {
+    const deck = [];
+    const ranks = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
+    for (const s of ['S', 'H', 'D', 'C'])
+      for (const r of ranks) deck.push(r + s);
+    deck.push('Joker1', 'Joker2');
+    return deck;
+  }
+  function jackarooRank(card) {
+    if (card === 'Joker1' || card === 'Joker2') return 'Joker';
+    return String(card).slice(0, -1);
+  }
+  function jackarooCardSteps(rank) {
+    if (rank === 'Q') return 12;
+    if (rank === 'K') return 13;
+    if (rank === 'Joker') return 15;
+    const n = Number(rank);
+    return Number.isInteger(n) && n >= 2 && n <= 10 ? n : 0;
+  }
+  // Ring cell for a marble, or -1 when it is in base, home or finished.
+  function jackarooAbs(seat, progress) {
+    if (progress < 0 || progress > 50) return -1;
+    return (JACKAROO_STARTS[seat] + progress) % 52;
+  }
+  function jackarooCounts(marbles) {
+    let base = 0, home = 0, finished = 0;
+    for (const p of marbles) {
+      if (p === -1) base++;
+      else if (p >= 51 && p <= 55) home++;
+      else if (p === 56) finished++;
+    }
+    return { base, home, finished };
+  }
+  function jackarooAllHome(marbles) {
+    return marbles.every((p) => p === 56);
+  }
+  function jackarooIsOpponent(seat, other) {
+    return seat % 2 !== other % 2;
+  }
+  function jackarooStartBlocked(g, s) {
+    const start = JACKAROO_STARTS[s];
+    for (let k = 0; k < 4; k++)
+      if (jackarooAbs(s, g.marbles[s][k]) === start) return true;
+    return false;
+  }
+  function jackarooCanBringOut(g, s) {
+    if (g.die !== 1 && g.die !== 6) return false;
+    if (!g.marbles[s].includes(-1)) return false;
+    return !jackarooStartBlocked(g, s);
+  }
+  // Bring one marble out of base onto the start cell. Kills opponents
+  // standing on the start cell; a marble of my own on the start blocks
+  // the exit entirely. marbleIndex < 0 brings out the first base marble.
+  function jackarooBringOut(g, s, marbleIndex) {
+    const marbles = g.marbles[s];
+    const i = marbleIndex >= 0 ? marbleIndex : marbles.indexOf(-1);
+    if (i < 0 || marbles[i] !== -1) return 0;
+    if (jackarooStartBlocked(g, s)) return 0;
+    marbles[i] = 0;
+    const start = JACKAROO_STARTS[s];
+    let killed = 0;
+    for (let o = 0; o < 4; o++) {
+      if (!jackarooIsOpponent(s, o)) continue;
+      for (let k = 0; k < 4; k++) {
+        if (jackarooAbs(o, g.marbles[o][k]) === start) {
+          g.marbles[o][k] = -1;
+          killed++;
+        }
+      }
+    }
+    return killed;
+  }
+  // One legal play. `card` is the index into the player's hand; `kind`
+  // is 'move' | 'bringOut' | 'swap'. `dieBringOut` means the die (6/1)
+  // brings a marble out first, then the card action runs.
+  function jackarooAction(card, kind, fields) {
+    return {
+      card,
+      kind,
+      marble: fields.marble ?? -1,
+      steps: fields.steps ?? 0,
+      aceChoice: fields.aceChoice ?? 0,
+      targetSeat: fields.targetSeat ?? -1,
+      targetMarble: fields.targetMarble ?? -1,
+      dieBringOut: fields.dieBringOut === true,
+    };
+  }
+  function jackarooLegal(g, s) {
+    if (g.result || s !== g.turn || !g.die) return [];
+    const out = [];
+    const marbles = g.marbles[s];
+    const dieOut = jackarooCanBringOut(g, s);
+    const startFree = !jackarooStartBlocked(g, s);
+    const hasBase = marbles.includes(-1);
+    g.hands[s].forEach((card, ci) => {
+      const rank = jackarooRank(card);
+      if (rank === 'J') {
+        // Swap one of my track marbles with any opponent track marble
+        // (neither in base nor in the home stretch).
+        for (let m = 0; m < 4; m++) {
+          const p = marbles[m];
+          if (p < 0 || p > 50) continue;
+          const myAbs = jackarooAbs(s, p);
+          for (let o = 0; o < 4; o++) {
+            if (!jackarooIsOpponent(s, o)) continue;
+            for (let k = 0; k < 4; k++) {
+              const q = g.marbles[o][k];
+              if (q < 0 || q > 50) continue;
+              const oppAbs = jackarooAbs(o, q);
+              // The cell just before a start is the home-entry gap: it
+              // has no progress value, so a swap landing there is illegal.
+              if ((oppAbs - JACKAROO_STARTS[s] + 52) % 52 === 51) continue;
+              if ((myAbs - JACKAROO_STARTS[o] + 52) % 52 === 51) continue;
+              out.push(jackarooAction(ci, 'swap', { marble: m, targetSeat: o, targetMarble: k }));
+              if (dieOut)
+                out.push(jackarooAction(ci, 'swap', { marble: m, targetSeat: o, targetMarble: k, dieBringOut: true }));
+            }
+          }
+        }
+        return;
+      }
+      const stepsList = rank === 'A' ? [1, 11] : [jackarooCardSteps(rank)];
+      for (const steps of stepsList) {
+        if (!steps) continue;
+        for (let m = 0; m < 4; m++) {
+          const p = marbles[m];
+          if (p >= 0 && p <= 55 && p + steps <= 56) {
+            out.push(jackarooAction(ci, 'move', { marble: m, steps, aceChoice: rank === 'A' ? steps : 0 }));
+            if (dieOut)
+              out.push(jackarooAction(ci, 'move', { marble: m, steps, aceChoice: rank === 'A' ? steps : 0, dieBringOut: true }));
+          } else if (p === -1 && dieOut) {
+            // A base marble moves only via the die bring-out, then the card.
+            out.push(jackarooAction(ci, 'move', { marble: m, steps, aceChoice: rank === 'A' ? steps : 0, dieBringOut: true }));
+          }
+        }
+      }
+      // Bring a marble out as the card's own effect (K / Joker), or spend
+      // any card on the die bring-out when the exit is open. Either way
+      // exactly one marble comes out and the card is consumed.
+      if (hasBase && startFree && ((rank === 'K' || rank === 'Joker') || dieOut))
+        out.push(jackarooAction(ci, 'bringOut', {}));
+    });
+    return out;
+  }
+  function jackarooNormalizeAction(a) {
+    a = a && typeof a === 'object' ? a : {};
+    const kind = a.kind === 'move' || a.kind === 'swap' || a.kind === 'bringOut' ? a.kind : '';
+    return jackarooAction(-1, kind, {
+      marble: Number.isInteger(a.marble) ? a.marble : -1,
+      steps: Number.isInteger(a.steps) ? a.steps : 0,
+      aceChoice: a.aceChoice === 1 || a.aceChoice === 11 ? a.aceChoice : 0,
+      targetSeat: Number.isInteger(a.targetSeat) ? a.targetSeat : -1,
+      targetMarble: Number.isInteger(a.targetMarble) ? a.targetMarble : -1,
+      dieBringOut: a.dieBringOut === true,
+    });
+  }
+  function jackarooSameAction(a, b) {
+    return a.kind === b.kind && a.marble === b.marble && a.steps === b.steps &&
+      a.aceChoice === b.aceChoice && a.targetSeat === b.targetSeat &&
+      a.targetMarble === b.targetMarble && a.dieBringOut === b.dieBringOut;
+  }
+  // Applies a legal action to a copy of nothing: mutates g.marbles in
+  // place (the caller already validated the action). Returns kills.
+  function jackarooApply(g, s, a) {
+    let killed = 0;
+    if (a.dieBringOut) {
+      const baseMarble = g.marbles[s][a.marble] === -1 ? a.marble : -1;
+      killed += jackarooBringOut(g, s, baseMarble);
+    }
+    if (a.kind === 'bringOut') {
+      killed += jackarooBringOut(g, s, -1);
+    } else if (a.kind === 'move') {
+      let p = g.marbles[s][a.marble];
+      if (p === -1) p = 0; // just brought out by the die
+      const next = p + a.steps;
+      g.marbles[s][a.marble] = next;
+      if (next <= 50) {
+        const abs = jackarooAbs(s, next);
+        if (!JACKAROO_SAFE.has(abs)) {
+          for (let o = 0; o < 4; o++) {
+            if (!jackarooIsOpponent(s, o)) continue;
+            for (let k = 0; k < 4; k++) {
+              if (jackarooAbs(o, g.marbles[o][k]) === abs) {
+                g.marbles[o][k] = -1;
+                killed++;
+              }
+            }
+          }
+        }
+      }
+    } else if (a.kind === 'swap') {
+      const myAbs = jackarooAbs(s, g.marbles[s][a.marble]);
+      const oppAbs = jackarooAbs(a.targetSeat, g.marbles[a.targetSeat][a.targetMarble]);
+      g.marbles[s][a.marble] = (oppAbs - JACKAROO_STARTS[s] + 52) % 52;
+      g.marbles[a.targetSeat][a.targetMarble] = (myAbs - JACKAROO_STARTS[a.targetSeat] + 52) % 52;
+    }
+    return killed;
+  }
+  function jackarooDraw(g, n) {
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      if (!g.deck.length) {
+        if (!g.discard.length) break;
+        g.deck = dominoShuffle(g.discard.splice(0));
+        g.discard = [];
+      }
+      out.push(g.deck.pop());
+    }
+    return out;
+  }
+  function jackarooRefill(g, s) {
+    if (g.hands[s].length === 0) g.hands[s] = jackarooDraw(g, JACKAROO_HAND);
+  }
+  function jackarooWinnerTeam(g) {
+    for (let t = 0; t < 2; t++) {
+      const seats = t === 0 ? [0, 2] : [1, 3];
+      let alive = false;
+      let allHome = true;
+      for (const s of seats) {
+        if (g.players[s].gone) continue;
+        alive = true;
+        if (!jackarooAllHome(g.marbles[s])) allHome = false;
+      }
+      if (alive && allHome) return t;
+    }
+    return -1;
+  }
+  function jackarooRoll(g) {
+    g.die = 1 + randomInt(6);
+  }
+  function jackarooNext(g) {
+    // Next player still in the game and not already all-home (a player
+    // with all 4 marbles home auto-passes); roll a fresh die for them.
+    for (let k = 1; k <= 4; k++) {
+      const i = (g.turn + k) % 4;
+      if (g.players[i].gone) continue;
+      if (jackarooAllHome(g.marbles[i])) continue;
+      g.turn = i;
+      jackarooRoll(g);
+      return;
+    }
+  }
+  function jackarooStateFor(code, g, s) {
+    const legalCards = [...new Set(jackarooLegal(g, s).map((a) => a.card))];
+    return {
+      roomCode: code,
+      gameId: g.id,
+      players: g.players.map((p, i) => {
+        const c = jackarooCounts(g.marbles[i]);
+        return {
+          id: p.id,
+          name: p.name,
+          uid: p.uid,
+          color: p.color,
+          gone: p.gone,
+          team: p.team,
+          base: c.base,
+          home: c.home,
+          finished: c.finished,
+          hand: i === s ? g.hands[i].slice() : undefined,
+        };
+      }),
+      marbles: g.marbles.map((m) => m.slice()),
+      die: g.die,
+      turn: g.turn,
+      legal: legalCards,
+      result: g.result,
+      lastEvent: g.lastEvent,
+    };
+  }
+  const jackarooEmit = (code, g) => {
+    g.players.forEach((p, i) => {
+      io.to(p.id).emit('jackarooState', jackarooStateFor(code, g, i));
+    });
+  };
+  const jackarooErr = (socket, code) =>
+    socket.emit('jackarooError', { message: code });
+  function jackarooFinish(code, g, result) {
+    if (g.result) return;
+    g.result = result;
+    g.die = 0;
+    jackarooEmit(code, g);
+    keep(jackaroo, code, g);
+  }
+  function jackarooStart(code, players) {
+    code = String(code);
+    if (!Array.isArray(players) || players.length !== 4) return false;
+    const deck = dominoShuffle(jackarooDeck());
+    const hands = players.map((_, i) =>
+      deck.slice(i * JACKAROO_HAND, (i + 1) * JACKAROO_HAND)
+    );
+    const g = {
+      id: randomUUID(),
+      players: players.map((p, i) => ({ ...pick(p, i), team: i % 2 })),
+      marbles: [[-1, -1, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1]],
+      hands,
+      deck: deck.slice(4 * JACKAROO_HAND),
+      discard: [],
+      turn: 0,
+      die: 0,
+      result: null,
+      ply: 0,
+      lastEvent: { type: 'start', seat: 0 },
+    };
+    jackaroo.set(code, g);
+    jackarooRoll(g);
+    return true;
+  }
+  function jackarooPlay(code, g, socket, cardId, action) {
+    if (g.result) return;
+    const s = seat(g, socket);
+    if (s < 0 || s !== g.turn) return jackarooErr(socket, 'not-your-turn');
+    const want = jackarooNormalizeAction(action);
+    const found = jackarooLegal(g, s).find((a) => jackarooSameAction(a, want));
+    if (!found) return jackarooErr(socket, 'illegal-card');
+    const card = g.hands[s][found.card];
+    if (card !== cardId) return jackarooErr(socket, 'illegal-card');
+    const killed = jackarooApply(g, s, found);
+    const hi = g.hands[s].indexOf(card);
+    if (hi >= 0) g.hands[s].splice(hi, 1);
+    g.discard.push(card);
+    g.ply++;
+    g.lastEvent = { type: 'play', seat: s, card, kind: found.kind, killed };
+    jackarooRefill(g, s);
+    const winner = jackarooWinnerTeam(g);
+    if (winner !== -1)
+      return jackarooFinish(code, g, {
+        winnerTeam: winner,
+        winnerSeats: winner === 0 ? [0, 2] : [1, 3],
+        reason: 'all-home',
+      });
+    jackarooNext(g);
+    jackarooEmit(code, g);
+    jackarooMaybeAutoPass(code, g);
+  }
+  function jackarooPass(code, g, socket) {
+    if (g.result) return;
+    const s = seat(g, socket);
+    if (s < 0 || s !== g.turn) return jackarooErr(socket, 'not-your-turn');
+    if (jackarooLegal(g, s).length) return jackarooErr(socket, 'pass-with-move');
+    g.ply++;
+    g.lastEvent = { type: 'pass', seat: s };
+    jackarooNext(g);
+    jackarooEmit(code, g);
+    jackarooMaybeAutoPass(code, g);
+  }
+  // No legal move: the turn must not stall on a player with nothing to
+  // do (same 1.5s backstop shape as Ludo's no-move advance). The ply
+  // guard cancels it if a play lands first.
+  function jackarooMaybeAutoPass(code, g) {
+    if (g.result) return;
+    if (jackarooLegal(g, g.turn).length) return;
+    const ply = g.ply;
+    const t = setTimeout(() => {
+      if (g.result || g.ply !== ply) return;
+      g.ply++;
+      g.lastEvent = { type: 'pass', seat: g.turn };
+      jackarooNext(g);
+      jackarooEmit(code, g);
+      jackarooMaybeAutoPass(code, g);
+    }, 1500);
+    t.unref?.();
+  }
+  function jackarooLeave(code, socket, reason) {
+    const g = jackaroo.get(code);
+    if (!g || g.result) return;
+    const s = seat(g, socket);
+    if (s < 0 || g.players[s].gone) return;
+    g.players[s].gone = true;
+    g.marbles[s] = [-2, -2, -2, -2];
+    g.lastEvent = { type: 'left', seat: s, reason };
+    g.ply++;
+    const winner = jackarooWinnerTeam(g);
+    if (winner !== -1)
+      return jackarooFinish(code, g, {
+        winnerTeam: winner,
+        winnerSeats: winner === 0 ? [0, 2] : [1, 3],
+        reason: 'all-home',
+      });
+    const aliveTeams = [0, 1].filter((t) => {
+      const seats = t === 0 ? [0, 2] : [1, 3];
+      return seats.some((i) => !g.players[i].gone);
+    });
+    if (aliveTeams.length === 1) {
+      const w = aliveTeams[0];
+      return jackarooFinish(code, g, {
+        winnerTeam: w,
+        winnerSeats: w === 0 ? [0, 2] : [1, 3],
+        reason: 'last-player',
+      });
+    }
+    if (g.turn === s) jackarooNext(g);
+    jackarooEmit(code, g);
+    jackarooMaybeAutoPass(code, g);
+  }
+
   // ---------- wiring ----------
   function start(type, code, players) {
     if (type === 'Ludo') return ludoStart(code, players);
     if (type === 'Racing') return raceStart(code, players);
     if (type === 'Domino') return dominoStart(code, players);
+    if (type === 'Jackaroo') return jackarooStart(code, players);
     return true;
   }
   function attach(socket) {
@@ -547,6 +961,27 @@ module.exports = function createPartyGames(io) {
       if (g) dominoPass(code, g, socket);
     });
     socket.on('dominoLeave', (d = {}) => dominoLeave(String(d.roomCode || ''), socket, 'left'));
+    socket.on('jackarooSync', (d = {}) => {
+      const code = String(d.roomCode || '');
+      const g = jackaroo.get(code);
+      if (!g) return;
+      const s = seat(g, socket);
+      if (s < 0) return;
+      g.players[s].id = socket.id;
+      socket.join(code);
+      socket.emit('jackarooState', jackarooStateFor(code, g, s));
+    });
+    socket.on('jackarooPlay', (d = {}) => {
+      const code = String(d.roomCode || '');
+      const g = jackaroo.get(code);
+      if (g) jackarooPlay(code, g, socket, d.cardId, d.action);
+    });
+    socket.on('jackarooPass', (d = {}) => {
+      const code = String(d.roomCode || '');
+      const g = jackaroo.get(code);
+      if (g) jackarooPass(code, g, socket);
+    });
+    socket.on('jackarooLeave', (d = {}) => jackarooLeave(String(d.roomCode || ''), socket, 'left'));
     socket.on('raceSync', (d = {}) => {
       const code = String(d.roomCode || '');
       const g = race.get(code);
@@ -569,6 +1004,7 @@ module.exports = function createPartyGames(io) {
     ludoLeave(code, socket, 'left');
     raceLeave(code, socket, 'left');
     dominoLeave(code, socket, 'left');
+    jackarooLeave(code, socket, 'left');
   }
   function disconnect(socket) {
     for (const [code, g] of ludo) {
@@ -601,6 +1037,16 @@ module.exports = function createPartyGames(io) {
       }, 60000);
       t.unref?.();
     }
+    for (const [code, g] of jackaroo) {
+      if (g.result) continue;
+      const s = seat(g, socket);
+      if (s < 0) continue;
+      const oldId = socket.id;
+      const t = setTimeout(() => {
+        if (!g.result && g.players[s].id === oldId) jackarooLeave(code, { id: oldId, identity: null }, 'disconnected');
+      }, 60000);
+      t.unref?.();
+    }
   }
-  return { start, attach, leave, disconnect, _ludo: ludo, _race: race, _domino: domino };
+  return { start, attach, leave, disconnect, _ludo: ludo, _race: race, _domino: domino, _jackaroo: jackaroo };
 };

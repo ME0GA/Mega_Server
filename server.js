@@ -25,6 +25,7 @@ const GAME_NAME_AR = {
   Chess: 'شطرنج',
   UNO: 'أونو',
   'Tile Match': 'مباراة البلاطات',
+  Jackaroo: 'جاكارو',
 };
 
 function startRefused(room, code, min, max) {
@@ -38,6 +39,9 @@ function startRefused(room, code, min, max) {
     needTwo: isArabic
       ? `${name} محتاج لاعبين اتنين بالظبط`
       : `${name} needs exactly two players`,
+    needFour: isArabic
+      ? `${name} محتاج 4 لاعبين بالظبط`
+      : `${name} needs exactly 4 players`,
   };
   return { code, game, min, max, message: messages[code] || code };
 }
@@ -1587,6 +1591,9 @@ io.on('connection', (socket) => {
       if (room.gameType === 'Chess' && !chessOnline.start(roomCode, room.members)) {
         return socket.emit('error', startRefused(room, 'needTwo', 2, 2));
       }
+      if (room.gameType === 'Jackaroo' && !partyGames.start(room.gameType, roomCode, room.members)) {
+        return socket.emit('error', startRefused(room, 'needFour', 4, 4));
+      }
       if ((room.gameType === 'Ludo' || room.gameType === 'Racing' || room.gameType === 'Domino') && !partyGames.start(room.gameType, roomCode, room.members)) {
         return socket.emit('error', startRefused(room, 'needPlayers', 2, 4));
       }
@@ -1823,6 +1830,12 @@ io.on('connection', (socket) => {
 
     if (room.gameType === 'Chess') {
       if (!chessOnline.start(roomCode, room.players)) return socket.emit('error', startRefused(room, 'needTwo', 2, 2));
+      room.status = 'playing';
+      return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
+    }
+
+    if (room.gameType === 'Jackaroo') {
+      if (!partyGames.start(room.gameType, roomCode, room.players)) return socket.emit('error', startRefused(room, 'needFour', 4, 4));
       room.status = 'playing';
       return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
     }
