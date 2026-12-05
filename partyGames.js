@@ -13,6 +13,7 @@ module.exports = function createPartyGames(io) {
   const race = new Map();
   const domino = new Map();
   const jackaroo = new Map();
+  const tarneeb = new Map();
 
   const pick = (p, i) => ({
     id: p.id,
@@ -910,12 +911,396 @@ module.exports = function createPartyGames(io) {
     jackarooMaybeAutoPass(code, g);
   }
 
+  // ---------- Tarneeb ----------
+  // Classic Tarneeb: 4 players, 2 teams (partners opposite: seats 0&2 vs
+  // 1&3), 52-card deck, 13 cards each, A high. Bidding starts after the
+  // dealer and goes clockwise, minimum 7, each bid strictly higher
+  // (max 13); 3 passes in a row after a bid end the bidding, the highest
+  // bidder picks the trump suit and leads the first trick. Players must
+  // follow the led suit if they have it; highest trump wins the trick,
+  // else highest card of the led suit. Bidding team takes >= bid tricks
+  // -> +bid match points, else the other team scores +bid. First team to
+  // 41 match points wins. A hand with no bid at all (4 passes) is
+  // redealt by the next dealer. A player who leaves mid-hand forfeits it
+  // for their team (other team +bid, or +7 with no bid); the next hand
+  // only starts when all four seats are still filled, otherwise the
+  // match ends 'last-player' at the next-hand boundary.
+  // Hands are private: state is built per player and emitted to each
+  // player's socket id individually, never broadcast with all hands.
+  const TARNEED_MIN_BID = 7;
+  const TARNEED_MAX_BID = 13;
+  const TARNEED_TARGET = 41;
+  const TARNEED_HAND_CARDS = 13;
+  const TARNEED_NEXT_HAND_MS = 8000;
+  const TARNEED_SUITS = ['spades', 'hearts', 'diamonds', 'clubs'];
+  const TARNEED_SUIT_LETTERS = { spades: 'S', hearts: 'H', diamonds: 'D', clubs: 'C' };
+  function tarneebDeck() {
+    const deck = [];
+    const ranks = ['A', 'K', 'Q', 'J', '10', '9', '8', '7', '6', '5', '4', '3', '2'];
+    for (const s of ['S', 'H', 'D', 'C'])
+      for (const r of ranks) deck.push(r + s);
+    return deck;
+  }
+  function tarneebRank(card) {
+    return String(card).slice(0, -1);
+  }
+  function tarneebSuit(card) {
+    return String(card).slice(-1);
+  }
+  function tarneebRankValue(card) {
+    const r = tarneebRank(card);
+    if (r === 'A') return 14;
+    if (r === 'K') return 13;
+    if (r === 'Q') return 12;
+    if (r === 'J') return 11;
+    return Number(r);
+  }
+  function tarneebTrumpLetter(suit) {
+    return TARNEED_SUIT_LETTERS[suit] || '';
+  }
+  // Index of the winning play in a complete trick: highest trump wins,
+  // else highest card of the led suit.
+  function tarneebTrickWinnerIndex(trick, trump) {
+    const trumpLetter = tarneebTrumpLetter(trump);
+    const led = tarneebSuit(trick[0].card);
+    let best = 0;
+    for (let i = 1; i < trick.length; i++) {
+      const c = trick[i].card;
+      const b = trick[best].card;
+      const cSuit = tarneebSuit(c);
+      const bSuit = tarneebSuit(b);
+      const cTrump = cSuit === trumpLetter;
+      const bTrump = bSuit === trumpLetter;
+      if (cTrump && !bTrump) {
+        best = i;
+        continue;
+      }
+      if (!cTrump && bTrump) continue;
+      if (cTrump && bTrump) {
+        if (tarneebRankValue(c) > tarneebRankValue(b)) best = i;
+        continue;
+      }
+      if (cSuit === led && bSuit !== led) {
+        best = i;
+        continue;
+      }
+      if (cSuit === led && bSuit === led && tarneebRankValue(c) > tarneebRankValue(b))
+        best = i;
+    }
+    return best;
+  }
+  function tarneebTeamOf(seat) {
+    return seat % 2;
+  }
+  // Winner when the match ends because seats are gone: the team with
+  // more players still in; 1v1 falls back to the higher match score,
+  // tie goes to team 0.
+  function tarneebLastPlayerWinner(g) {
+    const alive = (team) =>
+      (team === 0 ? [0, 2] : [1, 3]).filter((i) => !g.players[i].gone).length;
+    const a0 = alive(0);
+    const a1 = alive(1);
+    if (a0 !== a1) return a0 > a1 ? 0 : 1;
+    if (g.scores[0] !== g.scores[1]) return g.scores[0] > g.scores[1] ? 0 : 1;
+    return 0;
+  }
+  function tarneebStateFor(code, g, s) {
+    return {
+      roomCode: code,
+      gameId: g.id,
+      phase: g.phase,
+      players: g.players.map((p, i) => ({
+        id: p.id,
+        name: p.name,
+        uid: p.uid,
+        color: p.color,
+        gone: p.gone,
+        team: p.team,
+        tricks: g.trickWins[i],
+        hand: i === s ? [...g.hands[i]] : undefined,
+      })),
+      dealer: g.dealer,
+      turn: g.turn,
+      currentBid: g.currentBid,
+      currentBidder: g.currentBidder,
+      trump: g.trump,
+      currentTrick: g.currentTrick.map((t) => ({ seat: t.seat, card: t.card })),
+      tricksTaken: [...g.tricksTaken],
+      scores: [...g.scores],
+      handResult: g.handResult,
+      result: g.result,
+      lastEvent: g.lastEvent,
+      nextHandInMs: g.phase === 'hand-over' ? TARNEED_NEXT_HAND_MS : 0,
+    };
+  }
+  const tarneebEmit = (code, g) => {
+    g.players.forEach((p, i) => {
+      io.to(p.id).emit('tarneebState', tarneebStateFor(code, g, i));
+    });
+  };
+  const tarneebErr = (socket, code) =>
+    socket.emit('tarneebError', { message: code, code });
+  function tarneebClearTimer(g) {
+    if (g.nextHandTimer) {
+      clearTimeout(g.nextHandTimer);
+      g.nextHandTimer = null;
+    }
+  }
+  function tarneebFinish(code, g, result) {
+    if (g.result) return;
+    tarneebClearTimer(g);
+    g.result = result;
+    g.phase = 'match-over';
+    g.nextHandInMs = 0;
+    tarneebEmit(code, g);
+    keep(tarneeb, code, g);
+  }
+  // Deal a fresh hand. [dealer] rotates each hand; bidding starts with
+  // the player after the dealer.
+  function tarneebDealHand(g, dealer) {
+    const deck = dominoShuffle(tarneebDeck());
+    g.hands = [0, 1, 2, 3].map((i) =>
+      deck.slice(i * TARNEED_HAND_CARDS, (i + 1) * TARNEED_HAND_CARDS)
+    );
+    g.dealer = dealer;
+    g.phase = 'bidding';
+    g.turn = (dealer + 1) % 4;
+    g.currentBid = 0;
+    g.currentBidder = -1;
+    g.passes = 0;
+    g.trump = null;
+    g.currentTrick = [];
+    g.tricksTaken = [0, 0];
+    g.trickWins = [0, 0, 0, 0];
+    g.handResult = null;
+    g.nextHandInMs = 0;
+  }
+  function tarneebStart(code, players) {
+    code = String(code);
+    if (!Array.isArray(players) || players.length !== 4) return false;
+    const g = {
+      id: randomUUID(),
+      players: players.map((p, i) => ({ ...pick(p, i), team: i % 2 })),
+      hands: [[], [], [], []],
+      dealer: 0,
+      phase: 'bidding',
+      turn: 1,
+      currentBid: 0,
+      currentBidder: -1,
+      passes: 0,
+      trump: null,
+      currentTrick: [],
+      tricksTaken: [0, 0],
+      trickWins: [0, 0, 0, 0],
+      scores: [0, 0],
+      handResult: null,
+      result: null,
+      lastEvent: { type: 'start', seat: 0 },
+      nextHandInMs: 0,
+      nextHandTimer: null,
+    };
+    tarneebDealHand(g, 0);
+    g.lastEvent = { type: 'start', seat: 0 };
+    tarneeb.set(code, g);
+    return true;
+  }
+  function tarneebScheduleNextHand(code, g) {
+    tarneebClearTimer(g);
+    g.nextHandInMs = TARNEED_NEXT_HAND_MS;
+    const t = setTimeout(() => {
+      g.nextHandTimer = null;
+      if (g.result || g.phase !== 'hand-over') return;
+      // A hand needs all four seats: a gone player ends the match here.
+      const anyGone = g.players.some((p) => p.gone);
+      if (anyGone) {
+        const w = tarneebLastPlayerWinner(g);
+        return tarneebFinish(code, g, {
+          winnerTeam: w,
+          winnerSeats: w === 0 ? [0, 2] : [1, 3],
+          reason: 'last-player',
+        });
+      }
+      tarneebDealHand(g, (g.dealer + 1) % 4);
+      g.lastEvent = { type: 'new-hand', seat: g.dealer };
+      tarneebEmit(code, g);
+    }, TARNEED_NEXT_HAND_MS);
+    t.unref?.();
+    g.nextHandTimer = t;
+  }
+  // Scores one finished hand. [forfeit] is {leftSeat} when a leave ended
+  // the hand, else null for a normally played hand.
+  function tarneebEndHand(code, g, forfeit) {
+    const bidTeam = g.currentBidder >= 0 ? tarneebTeamOf(g.currentBidder) : -1;
+    let scoredTeam;
+    let points;
+    if (forfeit) {
+      scoredTeam = 1 - tarneebTeamOf(forfeit.leftSeat);
+      points = bidTeam >= 0 ? g.currentBid : 7;
+    } else {
+      points = g.currentBid;
+      scoredTeam =
+        g.tricksTaken[bidTeam] >= g.currentBid ? bidTeam : 1 - bidTeam;
+    }
+    g.scores[scoredTeam] += points;
+    g.handResult = {
+      bidder: g.currentBidder,
+      bid: g.currentBid,
+      tricksTaken: [...g.tricksTaken],
+      scoredTeam,
+      points,
+      forfeit: !!forfeit,
+      leftSeat: forfeit ? forfeit.leftSeat : -1,
+    };
+    g.lastEvent = { type: 'hand-over', team: scoredTeam, points };
+    if (g.scores[scoredTeam] >= TARNEED_TARGET) {
+      return tarneebFinish(code, g, {
+        winnerTeam: scoredTeam,
+        winnerSeats: scoredTeam === 0 ? [0, 2] : [1, 3],
+        reason: 'target-41',
+      });
+    }
+    g.phase = 'hand-over';
+    tarneebEmit(code, g);
+    tarneebScheduleNextHand(code, g);
+  }
+  function tarneebBid(code, g, socket, bid, pass) {
+    if (g.result || g.phase !== 'bidding')
+      return tarneebErr(socket, 'illegal-bid');
+    const s = seat(g, socket);
+    if (s < 0 || s !== g.turn) return tarneebErr(socket, 'not-your-turn');
+    if (pass === true) {
+      g.passes++;
+      g.lastEvent = { type: 'pass', seat: s };
+      if (g.currentBidder < 0 && g.passes >= 4) {
+        // Nobody bid at all: redeal by the next dealer.
+        tarneebDealHand(g, (g.dealer + 1) % 4);
+        g.lastEvent = { type: 'redeal', seat: g.dealer };
+        return tarneebEmit(code, g);
+      }
+      if (g.currentBidder >= 0 && g.passes >= 3) {
+        g.phase = 'trump-pick';
+        g.turn = g.currentBidder;
+        g.lastEvent = {
+          type: 'bid-won',
+          seat: g.currentBidder,
+          bid: g.currentBid,
+        };
+        return tarneebEmit(code, g);
+      }
+      g.turn = (g.turn + 1) % 4;
+      return tarneebEmit(code, g);
+    }
+    const b = Number(bid);
+    if (
+      !Number.isInteger(b) ||
+      b < TARNEED_MIN_BID ||
+      b > TARNEED_MAX_BID ||
+      b <= g.currentBid
+    )
+      return tarneebErr(socket, 'illegal-bid');
+    g.currentBid = b;
+    g.currentBidder = s;
+    g.passes = 0;
+    g.lastEvent = { type: 'bid', seat: s, bid: b };
+    g.turn = (g.turn + 1) % 4;
+    tarneebEmit(code, g);
+  }
+  function tarneebTrump(code, g, socket, suit) {
+    if (g.result || g.phase !== 'trump-pick')
+      return tarneebErr(socket, 'illegal-trump');
+    const s = seat(g, socket);
+    if (s < 0 || s !== g.currentBidder)
+      return tarneebErr(socket, 'not-your-turn');
+    if (!TARNEED_SUITS.includes(suit))
+      return tarneebErr(socket, 'illegal-trump');
+    g.trump = suit;
+    g.phase = 'playing';
+    g.turn = g.currentBidder;
+    g.lastEvent = { type: 'trump', seat: s, suit };
+    tarneebEmit(code, g);
+  }
+  function tarneebPlay(code, g, socket, cardId) {
+    if (g.result || g.phase !== 'playing')
+      return tarneebErr(socket, 'not-your-turn');
+    const s = seat(g, socket);
+    if (s < 0 || s !== g.turn) return tarneebErr(socket, 'not-your-turn');
+    const id = String(cardId || '');
+    const hi = g.hands[s].indexOf(id);
+    if (hi < 0) return tarneebErr(socket, 'illegal-card');
+    if (g.currentTrick.length > 0) {
+      const led = tarneebSuit(g.currentTrick[0].card);
+      const hasLed = g.hands[s].some((c) => tarneebSuit(c) === led);
+      if (hasLed && tarneebSuit(id) !== led)
+        return tarneebErr(socket, 'must-follow-suit');
+    }
+    g.hands[s].splice(hi, 1);
+    g.currentTrick.push({ seat: s, card: id });
+    g.lastEvent = { type: 'play', seat: s, card: id };
+    if (g.currentTrick.length === 4) {
+      const wi = tarneebTrickWinnerIndex(g.currentTrick, g.trump);
+      const winner = g.currentTrick[wi].seat;
+      g.trickWins[winner]++;
+      g.tricksTaken[tarneebTeamOf(winner)]++;
+      g.lastEvent = {
+        type: 'trick',
+        seat: winner,
+        cards: g.currentTrick.map((t) => t.card),
+      };
+      g.currentTrick = [];
+      g.turn = winner;
+      if (g.hands.every((h) => h.length === 0)) {
+        return tarneebEndHand(code, g, null);
+      }
+      return tarneebEmit(code, g);
+    }
+    g.turn = (g.turn + 1) % 4;
+    tarneebEmit(code, g);
+  }
+  function tarneebLeave(code, socket, reason) {
+    const g = tarneeb.get(code);
+    if (!g || g.result) return;
+    const s = seat(g, socket);
+    if (s < 0 || g.players[s].gone) return;
+    g.players[s].gone = true;
+    g.lastEvent = { type: 'left', seat: s, reason };
+    const aliveTeams = [0, 1].filter((t) =>
+      (t === 0 ? [0, 2] : [1, 3]).some((i) => !g.players[i].gone)
+    );
+    if (aliveTeams.length === 1) {
+      const w = aliveTeams[0];
+      return tarneebFinish(code, g, {
+        winnerTeam: w,
+        winnerSeats: w === 0 ? [0, 2] : [1, 3],
+        reason: 'last-player',
+      });
+    }
+    if (
+      g.phase === 'bidding' ||
+      g.phase === 'trump-pick' ||
+      g.phase === 'playing'
+    ) {
+      return tarneebEndHand(code, g, { leftSeat: s });
+    }
+    // Between hands there is no hand to forfeit, but the next hand needs
+    // four seats — the match cannot continue.
+    if (g.phase === 'hand-over') {
+      const w = tarneebLastPlayerWinner(g);
+      return tarneebFinish(code, g, {
+        winnerTeam: w,
+        winnerSeats: w === 0 ? [0, 2] : [1, 3],
+        reason: 'last-player',
+      });
+    }
+    tarneebEmit(code, g);
+  }
+
   // ---------- wiring ----------
   function start(type, code, players) {
     if (type === 'Ludo') return ludoStart(code, players);
     if (type === 'Racing') return raceStart(code, players);
     if (type === 'Domino') return dominoStart(code, players);
     if (type === 'Jackaroo') return jackarooStart(code, players);
+    if (type === 'Tarneeb') return tarneebStart(code, players);
     return true;
   }
   function attach(socket) {
@@ -982,6 +1367,32 @@ module.exports = function createPartyGames(io) {
       if (g) jackarooPass(code, g, socket);
     });
     socket.on('jackarooLeave', (d = {}) => jackarooLeave(String(d.roomCode || ''), socket, 'left'));
+    socket.on('tarneebSync', (d = {}) => {
+      const code = String(d.roomCode || '');
+      const g = tarneeb.get(code);
+      if (!g) return;
+      const s = seat(g, socket);
+      if (s < 0) return;
+      g.players[s].id = socket.id;
+      socket.join(code);
+      socket.emit('tarneebState', tarneebStateFor(code, g, s));
+    });
+    socket.on('tarneebBid', (d = {}) => {
+      const code = String(d.roomCode || '');
+      const g = tarneeb.get(code);
+      if (g) tarneebBid(code, g, socket, d.bid, d.pass);
+    });
+    socket.on('tarneebTrump', (d = {}) => {
+      const code = String(d.roomCode || '');
+      const g = tarneeb.get(code);
+      if (g) tarneebTrump(code, g, socket, d.suit);
+    });
+    socket.on('tarneebPlay', (d = {}) => {
+      const code = String(d.roomCode || '');
+      const g = tarneeb.get(code);
+      if (g) tarneebPlay(code, g, socket, d.cardId);
+    });
+    socket.on('tarneebLeave', (d = {}) => tarneebLeave(String(d.roomCode || ''), socket, 'left'));
     socket.on('raceSync', (d = {}) => {
       const code = String(d.roomCode || '');
       const g = race.get(code);
@@ -1005,6 +1416,7 @@ module.exports = function createPartyGames(io) {
     raceLeave(code, socket, 'left');
     dominoLeave(code, socket, 'left');
     jackarooLeave(code, socket, 'left');
+    tarneebLeave(code, socket, 'left');
   }
   function disconnect(socket) {
     for (const [code, g] of ludo) {
@@ -1047,6 +1459,16 @@ module.exports = function createPartyGames(io) {
       }, 60000);
       t.unref?.();
     }
+    for (const [code, g] of tarneeb) {
+      if (g.result) continue;
+      const s = seat(g, socket);
+      if (s < 0) continue;
+      const oldId = socket.id;
+      const t = setTimeout(() => {
+        if (!g.result && g.players[s].id === oldId) tarneebLeave(code, { id: oldId, identity: null }, 'disconnected');
+      }, 60000);
+      t.unref?.();
+    }
   }
-  return { start, attach, leave, disconnect, _ludo: ludo, _race: race, _domino: domino, _jackaroo: jackaroo };
+  return { start, attach, leave, disconnect, _ludo: ludo, _race: race, _domino: domino, _jackaroo: jackaroo, _tarneeb: tarneeb };
 };

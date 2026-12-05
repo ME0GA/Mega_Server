@@ -1591,7 +1591,7 @@ io.on('connection', (socket) => {
       if (room.gameType === 'Chess' && !chessOnline.start(roomCode, room.members)) {
         return socket.emit('error', startRefused(room, 'needTwo', 2, 2));
       }
-      if (room.gameType === 'Jackaroo' && !partyGames.start(room.gameType, roomCode, room.members)) {
+      if ((room.gameType === 'Jackaroo' || room.gameType === 'Tarneeb') && !partyGames.start(room.gameType, roomCode, room.members)) {
         return socket.emit('error', startRefused(room, 'needFour', 4, 4));
       }
       if ((room.gameType === 'Ludo' || room.gameType === 'Racing' || room.gameType === 'Domino') && !partyGames.start(room.gameType, roomCode, room.members)) {
@@ -1834,7 +1834,7 @@ io.on('connection', (socket) => {
       return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
     }
 
-    if (room.gameType === 'Jackaroo') {
+    if (room.gameType === 'Jackaroo' || room.gameType === 'Tarneeb') {
       if (!partyGames.start(room.gameType, roomCode, room.players)) return socket.emit('error', startRefused(room, 'needFour', 4, 4));
       room.status = 'playing';
       return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
