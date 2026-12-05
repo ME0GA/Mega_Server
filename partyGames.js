@@ -1,6 +1,7 @@
 'use strict';
-// Server-authoritative Ludo, Racing (tap race), Domino, Jackaroo, Tarneeb and Backgammon for Kivoo rooms.
+// Server-authoritative Ludo, Racing (tap race), Domino, Jackaroo, Tarneeb, Backgammon and 8 Ball Pool for Kivoo rooms.
 const { randomUUID, randomInt } = require('crypto');
+const poolPhysics = require('./poolPhysics');
 const STARTS = [0, 13, 26, 39];
 const SAFE = new Set([0, 8, 13, 21, 26, 34, 39, 47]);
 const HOME = 56;
@@ -15,6 +16,7 @@ module.exports = function createPartyGames(io) {
   const jackaroo = new Map();
   const tarneeb = new Map();
   const backgammon = new Map();
+  const pool = new Map();
 
   const pick = (p, i) => ({
     id: p.id,
@@ -1710,6 +1712,197 @@ module.exports = function createPartyGames(io) {
     backgammonFinish(code, g, 1 - s, 'last-player');
   }
 
+  // ---------- 8 Ball Pool ----------
+  // Miniclip-style 8 Ball Pool, server-authoritative. The physics lives
+  // in poolPhysics.js (same constants + sim + legality rules as the
+  // client's lib/pool/pool_engine.dart, which is used for tests and the
+  // aim guide only). The client sends ONLY the shot intent (angle,
+  // power, spin); the server runs the full sim and broadcasts the
+  // sampled trajectory, which the client plays back. All balls are
+  // public, so one [poolState] is broadcast to the whole room. Single
+  // game per room in v1 (no rematch).
+  function poolState(code, g) {
+    return {
+      roomCode: code,
+      gameId: g.id,
+      players: g.players.map((p) => ({
+        id: p.id,
+        name: p.name,
+        uid: p.uid,
+        color: p.color,
+        gone: p.gone,
+      })),
+      balls: g.balls.map((b) => ({
+        n: b.n,
+        x: Math.round(b.x * 1000) / 1000,
+        y: Math.round(b.y * 1000) / 1000,
+        pocketed: !!b.pocketed,
+      })),
+      groups: { seat0: g.groups.seat0, seat1: g.groups.seat1 },
+      turn: g.turn,
+      phase: g.phase,
+      ballInHandSeat: g.ballInHandSeat,
+      trajectory: g.trajectory || [],
+      shotEvents: g.shotEvents,
+      result: g.result,
+      lastEvent: g.lastEvent,
+      ply: g.ply,
+    };
+  }
+  const poolEmit = (code, g) =>
+    io.to(code).emit('poolState', poolState(code, g));
+  const poolErr = (socket, code) =>
+    socket.emit('poolError', { message: code, code });
+  function poolFinish(code, g, winnerSeat, reason) {
+    if (g.result) return;
+    g.result = {
+      winner: winnerSeat,
+      uid: g.players[winnerSeat].uid,
+      reason,
+    };
+    g.phase = 'over';
+    g.ballInHandSeat = -1;
+    poolEmit(code, g);
+    keep(pool, code, g);
+  }
+  function poolStart(code, players) {
+    code = String(code);
+    if (!Array.isArray(players) || players.length !== 2) return false;
+    const g = {
+      id: randomUUID(),
+      players: players.map((p, i) => pick(p, i)),
+      balls: poolPhysics.poolRackedBalls(),
+      groups: { seat0: null, seat1: null },
+      turn: 0,
+      phase: 'break',
+      ballInHandSeat: -1,
+      trajectory: [],
+      shotEvents: {},
+      result: null,
+      lastEvent: { type: 'started' },
+      ply: 0,
+    };
+    pool.set(code, g);
+    poolEmit(code, g);
+    return true;
+  }
+  function poolShoot(code, g, socket, angle, power, spin) {
+    if (g.result) return;
+    const s = seat(g, socket);
+    if (s < 0 || s !== g.turn) return poolErr(socket, 'not-your-turn');
+    if (g.phase === 'ball-in-hand') return poolErr(socket, 'place-cue-first');
+    const a = Number(angle);
+    const p = Number(power);
+    if (!Number.isFinite(a) || !Number.isFinite(p)) {
+      return poolErr(socket, 'illegal-shot');
+    }
+    const sx = spin && Number.isFinite(Number(spin.x)) ? Number(spin.x) : 0;
+    const sy = spin && Number.isFinite(Number(spin.y)) ? Number(spin.y) : 0;
+    const shooterGroup = g.groups['seat' + s];
+    const shooterOnEight = poolPhysics.poolIsOnEight(shooterGroup, g.balls);
+    const isBreak = g.phase === 'break';
+    const sim = poolPhysics.poolSimulate(g.balls, {
+      angle: a,
+      power: p,
+      spinX: sx,
+      spinY: sy,
+    });
+    const out = poolPhysics.poolAnalyzeShot({
+      shooterSeat: s,
+      shooterGroup,
+      isBreak,
+      shooterOnEight,
+      sim,
+    });
+    // Apply the sim's final state (jumped balls stay down: pocketed).
+    g.balls = sim.balls.map((b) => ({
+      n: b.n,
+      x: b.x,
+      y: b.y,
+      vx: 0,
+      vy: 0,
+      pocketed: !!b.pocketed || !!b.offTable,
+      offTable: !!b.offTable,
+    }));
+    if (out.assignedGroup) {
+      g.groups['seat' + s] = out.assignedGroup;
+      g.groups['seat' + (1 - s)] =
+        out.assignedGroup === 'solids' ? 'stripes' : 'solids';
+    }
+    g.shotEvents = {
+      firstContact: sim.firstContact,
+      pocketed: sim.pocketed,
+      jumped: sim.jumped,
+      foul: out.foul,
+      foulReason: out.foulReason,
+    };
+    g.trajectory = sim.trajectory;
+    g.ply++;
+    g.lastEvent = {
+      type: 'shot',
+      seat: s,
+      pocketed: sim.pocketed,
+      foul: out.foul,
+      foulReason: out.foulReason,
+    };
+    if (out.shooterWins || out.shooterLoses) {
+      const winner = out.shooterWins ? s : 1 - s;
+      return poolFinish(code, g, winner, out.endReason);
+    }
+    if (out.foul) {
+      // Foul: the opponent gets ball in hand anywhere on the table.
+      g.turn = 1 - s;
+      g.phase = 'ball-in-hand';
+      g.ballInHandSeat = 1 - s;
+    } else if (out.shooterContinues) {
+      g.turn = s;
+      g.phase = 'playing';
+    } else {
+      g.turn = 1 - s;
+      g.phase = 'playing';
+    }
+    poolEmit(code, g);
+  }
+  function poolPlace(code, g, socket, x, y) {
+    if (g.result) return;
+    const s = seat(g, socket);
+    if (s < 0 || s !== g.turn) return poolErr(socket, 'not-your-turn');
+    if (g.phase !== 'ball-in-hand' || g.ballInHandSeat !== s) {
+      return poolErr(socket, 'place-cue-first');
+    }
+    const px = Number(x);
+    const py = Number(y);
+    if (!Number.isFinite(px) || !Number.isFinite(py)) {
+      return poolErr(socket, 'bad-placement');
+    }
+    if (!poolPhysics.poolPlacementValid(g.balls, px, py)) {
+      return poolErr(socket, 'bad-placement');
+    }
+    const cue = g.balls.find((b) => b.n === 0);
+    cue.x = px;
+    cue.y = py;
+    cue.vx = 0;
+    cue.vy = 0;
+    cue.pocketed = false;
+    cue.offTable = false;
+    g.phase = 'playing';
+    g.ballInHandSeat = -1;
+    g.trajectory = [];
+    g.ply++;
+    g.lastEvent = { type: 'placed', seat: s };
+    poolEmit(code, g);
+  }
+  function poolLeave(code, socket, reason) {
+    const g = pool.get(code);
+    if (!g || g.result) return;
+    const s = seat(g, socket);
+    if (s < 0 || g.players[s].gone) return;
+    g.players[s].gone = true;
+    g.lastEvent = { type: 'left', seat: s, reason };
+    g.ply++;
+    poolFinish(code, g, 1 - s, 'last-player');
+  }
+
   // ---------- wiring ----------
   function start(type, code, players) {
     if (type === 'Ludo') return ludoStart(code, players);
@@ -1718,6 +1911,7 @@ module.exports = function createPartyGames(io) {
     if (type === 'Jackaroo') return jackarooStart(code, players);
     if (type === 'Tarneeb') return tarneebStart(code, players);
     if (type === 'Backgammon') return backgammonStart(code, players);
+    if (type === '8 Ball Pool') return poolStart(code, players);
     return true;
   }
   function attach(socket) {
@@ -1841,6 +2035,27 @@ module.exports = function createPartyGames(io) {
       if (g) backgammonDoubleResponse(code, g, socket, d.accept);
     });
     socket.on('backgammonLeave', (d = {}) => backgammonLeave(String(d.roomCode || ''), socket, 'left'));
+    socket.on('poolSync', (d = {}) => {
+      const code = String(d.roomCode || '');
+      const g = pool.get(code);
+      if (!g) return;
+      const s = seat(g, socket);
+      if (s < 0) return;
+      g.players[s].id = socket.id;
+      socket.join(code);
+      socket.emit('poolState', poolState(code, g));
+    });
+    socket.on('poolShoot', (d = {}) => {
+      const code = String(d.roomCode || '');
+      const g = pool.get(code);
+      if (g) poolShoot(code, g, socket, d.angle, d.power, d.spin);
+    });
+    socket.on('poolPlace', (d = {}) => {
+      const code = String(d.roomCode || '');
+      const g = pool.get(code);
+      if (g) poolPlace(code, g, socket, d.x, d.y);
+    });
+    socket.on('poolLeave', (d = {}) => poolLeave(String(d.roomCode || ''), socket, 'left'));
     socket.on('raceSync', (d = {}) => {
       const code = String(d.roomCode || '');
       const g = race.get(code);
@@ -1866,6 +2081,7 @@ module.exports = function createPartyGames(io) {
     jackarooLeave(code, socket, 'left');
     tarneebLeave(code, socket, 'left');
     backgammonLeave(code, socket, 'left');
+    poolLeave(code, socket, 'left');
   }
   function disconnect(socket) {
     for (const [code, g] of ludo) {
@@ -1928,6 +2144,16 @@ module.exports = function createPartyGames(io) {
       }, 60000);
       t.unref?.();
     }
+    for (const [code, g] of pool) {
+      if (g.result) continue;
+      const s = seat(g, socket);
+      if (s < 0) continue;
+      const oldId = socket.id;
+      const t = setTimeout(() => {
+        if (!g.result && g.players[s].id === oldId) poolLeave(code, { id: oldId, identity: null }, 'disconnected');
+      }, 60000);
+      t.unref?.();
+    }
   }
-  return { start, attach, leave, disconnect, _ludo: ludo, _race: race, _domino: domino, _jackaroo: jackaroo, _tarneeb: tarneeb, _backgammon: backgammon };
+  return { start, attach, leave, disconnect, _ludo: ludo, _race: race, _domino: domino, _jackaroo: jackaroo, _tarneeb: tarneeb, _backgammon: backgammon, _pool: pool };
 };
