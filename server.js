@@ -46,12 +46,16 @@ const app = express();
 const server = http.createServer(app);
 app.set('trust proxy', 1);
 
-// KIVOO_SECFIX S9: room codes are 8 alphanumeric characters from a secure
-// random source — 6 digits (1M combinations) are brute-forceable by a bot.
-// Old 6-digit codes still join: lookups match the code string exactly, so
-// rooms created before this change keep working until they close.
-const ROOM_CODE_LENGTH = 8;
-const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+// BUG 2 FIX (2026-12-05): room codes are 6 digits again (100000-999999),
+// as the app and its players expect — the 8-letter codes from S9 broke
+// join-by-code UX (hard to type or speak aloud) and the clients'
+// notification validation. 6 digits = 1M combinations, so brute-forcing
+// is possible in theory; the mitigation is the join-fail rate limiting on
+// the join handlers, plus codes that only live while the room is open.
+// Old 8-letter codes still join: lookups match the code string exactly,
+// so rooms created before this change keep working until they close.
+// (S9's crypto.randomBytes requirement stays — randomInt is the same
+// secure source, just numeric.)
 
 // Socket.IO listeners run unguarded: one malformed message used to throw an
 // uncaught error and take the whole server (and every live room) down with it.
@@ -762,15 +766,9 @@ const sampleQuestions = [
 ];
 
 function generateRoomCode() {
-  // KIVOO_SECFIX S9: crypto.randomBytes, not Math.random — the code must
-  // not be predictable from a previous code. Ambiguous characters (0/O,
-  // 1/l/I) are left out of the alphabet so codes stay readable when spoken.
-  const bytes = crypto.randomBytes(ROOM_CODE_LENGTH);
-  let code = '';
-  for (const byte of bytes) {
-    code += ROOM_CODE_ALPHABET[byte % ROOM_CODE_ALPHABET.length];
-  }
-  return code;
+  // BUG 2 FIX (2026-12-05): 6 digits again. crypto.randomInt, not
+  // Math.random — the code must not be predictable from a previous code.
+  return String(crypto.randomInt(100000, 1000000));
 }
 
 // دالة إظهار النتيجة والانتقال للسؤال التالي
