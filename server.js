@@ -1587,7 +1587,7 @@ io.on('connection', (socket) => {
       if (room.gameType === 'Chess' && !chessOnline.start(roomCode, room.members)) {
         return socket.emit('error', startRefused(room, 'needTwo', 2, 2));
       }
-      if ((room.gameType === 'Ludo' || room.gameType === 'Racing') && !partyGames.start(room.gameType, roomCode, room.members)) {
+      if ((room.gameType === 'Ludo' || room.gameType === 'Racing' || room.gameType === 'Domino') && !partyGames.start(room.gameType, roomCode, room.members)) {
         return socket.emit('error', startRefused(room, 'needPlayers', 2, 4));
       }
       // KIVOO_UNO_SERVER (S3): the server deals the UNO hands here, before
@@ -1827,7 +1827,7 @@ io.on('connection', (socket) => {
       return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
     }
 
-    if (room.gameType === 'Ludo' || room.gameType === 'Racing') {
+    if (room.gameType === 'Ludo' || room.gameType === 'Racing' || room.gameType === 'Domino') {
       if (!partyGames.start(room.gameType, roomCode, room.players)) return socket.emit('error', startRefused(room, 'needPlayers', 2, 4));
       room.status = 'playing';
       return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
