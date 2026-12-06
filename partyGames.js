@@ -1721,10 +1721,30 @@ module.exports = function createPartyGames(io) {
   // sampled trajectory, which the client plays back. All balls are
   // public, so one [poolState] is broadcast to the whole room. Single
   // game per room in v1 (no rematch).
+  //
+  // CALL-POCKET (server-adjudicated): the client sends `calledPocket`
+  // (pocket index, lib/services/pool_online.dart) with each shot; the
+  // server enforces it in poolAnalyzeShot — 8 in the wrong pocket =
+  // LOSS ('wrong-pocket'), a ball pocketed with nothing in the called
+  // pocket = foul ('wrong-pocket') when the "Call Pocket on All Shots"
+  // variant is on. A missing call is NOT punished (old clients never
+  // send one). The variant flag + venue travel on the game record:
+  // `poolState` carries `callPocketAllShots` and `venueId`, set from
+  // the room's `gameOptions` / `venueId` at start (server.js). Until
+  // the client sends them at room creation, online play is 8-only
+  // call-pocket with no venue.
   function poolState(code, g) {
     return {
       roomCode: code,
       gameId: g.id,
+      // Ranked-venue context: '' when this room has no venue (casual
+      // room games). The client uses it for PoolRings.recordMatch at
+      // match end — no venue means no ring.
+      venueId: g.venueId || '',
+      // Event variant flag: true only when the room was created with
+      // gameOptions.callPocketAllShots. The client also reads it to
+      // show the call UI on every shot (not just on the 8).
+      callPocketAllShots: !!g.callPocketAllShots,
       players: g.players.map((p) => ({
         id: p.id,
         name: p.name,
@@ -1765,7 +1785,7 @@ module.exports = function createPartyGames(io) {
     poolEmit(code, g);
     keep(pool, code, g);
   }
-  function poolStart(code, players) {
+  function poolStart(code, players, options = {}) {
     code = String(code);
     if (!Array.isArray(players) || players.length !== 2) return false;
     const g = {
@@ -1773,6 +1793,10 @@ module.exports = function createPartyGames(io) {
       players: players.map((p, i) => pick(p, i)),
       balls: poolPhysics.poolRackedBalls(),
       groups: { seat0: null, seat1: null },
+      // Venue + variant, from the room (server.js startGame). Both
+      // default off: casual rooms have no venue and 8-only calls.
+      venueId: (options && options.venueId) || '',
+      callPocketAllShots: !!(options && options.callPocketAllShots),
       turn: 0,
       phase: 'break',
       ballInHandSeat: -1,
@@ -1786,7 +1810,7 @@ module.exports = function createPartyGames(io) {
     poolEmit(code, g);
     return true;
   }
-  function poolShoot(code, g, socket, angle, power, spin) {
+  function poolShoot(code, g, socket, angle, power, spin, calledPocket) {
     if (g.result) return;
     const s = seat(g, socket);
     if (s < 0 || s !== g.turn) return poolErr(socket, 'not-your-turn');
@@ -1798,6 +1822,11 @@ module.exports = function createPartyGames(io) {
     }
     const sx = spin && Number.isFinite(Number(spin.x)) ? Number(spin.x) : 0;
     const sy = spin && Number.isFinite(Number(spin.y)) ? Number(spin.y) : 0;
+    // The called pocket (index into POOL_POCKETS, 0-5). Anything else
+    // is treated as "no call" — old clients never send one, and a
+    // missing call is never punished (see poolAnalyzeShot).
+    const cp = Number(calledPocket);
+    const call = Number.isInteger(cp) && cp >= 0 && cp < 6 ? cp : null;
     const shooterGroup = g.groups['seat' + s];
     const shooterOnEight = poolPhysics.poolIsOnEight(shooterGroup, g.balls);
     const isBreak = g.phase === 'break';
@@ -1813,6 +1842,10 @@ module.exports = function createPartyGames(io) {
       isBreak,
       shooterOnEight,
       sim,
+      calledPocket: call,
+      // A call is required on the 8, or on every shot when the room's
+      // "Call Pocket on All Shots" variant is on. Never on the break.
+      callPocketRequired: (shooterOnEight || g.callPocketAllShots) && !isBreak,
     });
     // Apply the sim's final state (jumped balls stay down: pocketed).
     g.balls = sim.balls.map((b) => ({
@@ -1832,6 +1865,9 @@ module.exports = function createPartyGames(io) {
     g.shotEvents = {
       firstContact: sim.firstContact,
       pocketed: sim.pocketed,
+      pocketedPockets: sim.pocketedPockets || [],
+      eightPocketIndex: out.eightPocketIndex ?? null,
+      calledPocket: call,
       jumped: sim.jumped,
       foul: out.foul,
       foulReason: out.foulReason,
@@ -1904,14 +1940,14 @@ module.exports = function createPartyGames(io) {
   }
 
   // ---------- wiring ----------
-  function start(type, code, players) {
+  function start(type, code, players, options = {}) {
     if (type === 'Ludo') return ludoStart(code, players);
     if (type === 'Racing') return raceStart(code, players);
     if (type === 'Domino') return dominoStart(code, players);
     if (type === 'Jackaroo') return jackarooStart(code, players);
     if (type === 'Tarneeb') return tarneebStart(code, players);
     if (type === 'Backgammon') return backgammonStart(code, players);
-    if (type === '8 Ball Pool') return poolStart(code, players);
+    if (type === '8 Ball Pool') return poolStart(code, players, options);
     return true;
   }
   function attach(socket) {
@@ -2048,7 +2084,7 @@ module.exports = function createPartyGames(io) {
     socket.on('poolShoot', (d = {}) => {
       const code = String(d.roomCode || '');
       const g = pool.get(code);
-      if (g) poolShoot(code, g, socket, d.angle, d.power, d.spin);
+      if (g) poolShoot(code, g, socket, d.angle, d.power, d.spin, d.calledPocket);
     });
     socket.on('poolPlace', (d = {}) => {
       const code = String(d.roomCode || '');
