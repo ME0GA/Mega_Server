@@ -9,6 +9,7 @@ const multer = require('multer');
 const createTileMatchOnline = require('./tileMatchOnline');
 const createUnoOnline = require('./unoOnline');
 const createChessOnline = require('./chessOnline');
+const createPoolOnline = require('./poolOnline');
 const createPartyGames = require('./partyGames');
 const { attachPush } = require('./push');
 // KIVOO_SECFIX S6: isGuest + reverifySocket + refreshIdentity gate
@@ -848,6 +849,7 @@ function endGame(roomCode) {
 }
 
 const chessOnline = createChessOnline(io);
+const poolOnline = createPoolOnline(io, { uidOf, isGuest });
 const partyGames = createPartyGames(io);
 // UNO room state on the server. Step 2: the engine is authoritative —
 // server.js starts it from startGame / launchGame, leaves and disconnects
@@ -901,6 +903,7 @@ io.on('connection', (socket) => {
   tileMatchOnline.attach(socket);
   unoOnline.attach(socket);
   chessOnline.attach(socket);
+  poolOnline.attach(socket);
   partyGames.attach(socket);
 
   // --- 0. إنشاء وإرسال Player ID فريد للعميل عند الاتصال ---
@@ -1597,7 +1600,7 @@ io.on('connection', (socket) => {
       if (room.gameType === 'Backgammon' && !partyGames.start(room.gameType, roomCode, room.members)) {
         return socket.emit('error', startRefused(room, 'needTwo', 2, 2));
       }
-      if (room.gameType === '8 Ball Pool' && !partyGames.start(room.gameType, roomCode, room.members)) {
+      if (room.gameType === '8 Ball Pool' && !partyGames.start(room.gameType, roomCode, room.members, { venueId: room.venueId || '', callPocketAllShots: !!(room.gameOptions && room.gameOptions.callPocketAllShots) })) {
         return socket.emit('error', startRefused(room, 'needTwo', 2, 2));
       }
       if ((room.gameType === 'Ludo' || room.gameType === 'Racing' || room.gameType === 'Domino') && !partyGames.start(room.gameType, roomCode, room.members)) {
@@ -1684,6 +1687,11 @@ io.on('connection', (socket) => {
       host: socket.id,
       hostUid: uidOf(socket),
       gameType: data.gameType || 'Default Game',
+      // Pool venue + variant options (forward-compatible: the client
+      // does not send them yet; partyGames.start reads them for the
+      // 8 Ball Pool game record — see pool-call-pocket patch).
+      venueId: data.venueId || '',
+      gameOptions: data.gameOptions || {},
       // KIVOO_SECFIX S6: clamp maxPlayers to the allowed values — the
       // client used to choose it freely.
       maxPlayers: Math.min(Math.max(Number(data.maxPlayers) || 4, 2), 8),
@@ -1853,7 +1861,7 @@ io.on('connection', (socket) => {
     }
 
     if (room.gameType === '8 Ball Pool') {
-      if (!partyGames.start(room.gameType, roomCode, room.players)) return socket.emit('error', startRefused(room, 'needTwo', 2, 2));
+      if (!partyGames.start(room.gameType, roomCode, room.players, { venueId: room.venueId || '', callPocketAllShots: !!(room.gameOptions && room.gameOptions.callPocketAllShots) })) return socket.emit('error', startRefused(room, 'needTwo', 2, 2));
       room.status = 'playing';
       return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
     }
