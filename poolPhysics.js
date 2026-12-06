@@ -201,6 +201,10 @@ function poolSimulate(start, opts) {
   let firstContactStep = -1;
   let railAfterContact = false;
   const pocketed = [];
+  // Pocket index (into POOL_POCKETS) for each ball in [pocketed], same
+  // order — mirrors the client's pool_engine.dart `pocketedPockets`, so
+  // call-pocket can check WHERE the 8 (or any ball) actually dropped.
+  const pocketedPockets = [];
   const jumped = [];
   const trajectory = [];
   const frame = () =>
@@ -272,7 +276,8 @@ function poolSimulate(start, opts) {
     // 2. Pocket capture.
     for (const b of balls) {
       if (!poolBallOnTable(b)) continue;
-      for (const p of POOL_POCKETS) {
+      for (let pi = 0; pi < POOL_POCKETS.length; pi++) {
+        const p = POOL_POCKETS[pi];
         const dx = b.x - p.x;
         const dy = b.y - p.y;
         if (dx * dx + dy * dy < p.radius * p.radius) {
@@ -280,6 +285,7 @@ function poolSimulate(start, opts) {
           b.vx = 0;
           b.vy = 0;
           pocketed.push(b.n);
+          pocketedPockets.push(pi);
           break;
         }
       }
@@ -448,6 +454,7 @@ function poolSimulate(start, opts) {
     balls,
     firstContact,
     pocketed,
+    pocketedPockets,
     jumped,
     railAfterContact,
     simSeconds: step * POOL_TIME_STEP,
@@ -463,13 +470,27 @@ function poolSimulate(start, opts) {
 /// shooter's assigned group or null for an open table; [opts.isBreak]
 /// marks the break shot (pocketed balls do not assign groups);
 /// [opts.shooterOnEight] is true when the shooter had already cleared
-/// their whole group before this shot. Returns:
-/// { foul, foulReason, eightPocketed, shooterWins, shooterLoses,
-///   endReason, assignedGroup, shooterContinues, pocketed, jumped,
-///   firstContact }.
+/// their whole group before this shot. [opts.calledPocket] is the
+/// pocket index the shooter called (into POOL_POCKETS, or null when the
+/// client sent none); [opts.callPocketRequired] is true when the shooter
+/// is on the 8 or the "Call Pocket on All Shots" event variant is on
+/// for this game (the break is exempt — it is false there). Returns:
+/// { foul, foulReason, eightPocketed, eightPocketIndex, shooterWins,
+///   shooterLoses, endReason, assignedGroup, shooterContinues,
+///   pocketed, jumped, firstContact }.
 /// Foul codes: 'no-contact' | 'wrong-ball-first' | 'scratch' |
-/// 'cue-off-table' | 'jumped' | 'no-rail'. End reasons: 'break-eight' |
-/// 'eight' | 'early-eight' | 'eight-foul' | 'eight-off-table'.
+/// 'cue-off-table' | 'jumped' | 'no-rail' | 'wrong-pocket'. End
+/// reasons: 'break-eight' | 'eight' | 'early-eight' | 'eight-foul' |
+/// 'eight-off-table' | 'wrong-pocket'.
+/// CALL-POCKET (server rule — mirrors the client's pool_engine.dart
+/// except for the no-call case): potting the 8 in any pocket other than
+/// the called one is a LOSS ('wrong-pocket'); potting a ball with no
+/// ball at all in the called pocket is a foul ('wrong-pocket') when the
+/// variant is on. A MISSING call is NOT punished: old clients never
+/// send one, so no-call keeps the legacy ruling (8 sunk legally =
+/// win). A cheating client can dodge adjudication by omitting the call
+/// — accepted pre-Blaze; the honest client always sends it, because
+/// its UI blocks shooting on the 8 until a pocket is called.
 function poolAnalyzeShot(opts) {
   const sim = opts.sim;
   const shooterGroup = opts.shooterGroup || null;
@@ -479,6 +500,19 @@ function poolAnalyzeShot(opts) {
   const jumped = sim.jumped;
   const eightPocketed = sim.eightPocketed;
   const eightOffTable = sim.eightOffTable;
+  const pocketedPockets = Array.isArray(sim.pocketedPockets)
+    ? sim.pocketedPockets
+    : [];
+  // Where the 8 dropped (null when it did not drop).
+  let eightPocketIndex = null;
+  if (eightPocketed) {
+    const i = pocketed.indexOf(8);
+    if (i >= 0 && i < pocketedPockets.length) eightPocketIndex = pocketedPockets[i];
+  }
+  const calledPocket = Number.isInteger(opts.calledPocket)
+    ? opts.calledPocket
+    : null;
+  const callPocketRequired = !!opts.callPocketRequired;
 
   // Fouls, in the order they are reported: wrong ball first (it happens
   // before anything else on the shot), then the cue ball dropping or
@@ -512,7 +546,7 @@ function poolAnalyzeShot(opts) {
   ) {
     foulReason = 'no-rail';
   }
-  const foul = foulReason !== null;
+  let foul = foulReason !== null;
 
   // The 8-ball decides the game.
   let shooterWins = false;
@@ -525,6 +559,16 @@ function poolAnalyzeShot(opts) {
     if (isBreak) {
       shooterWins = true;
       endReason = 'break-eight';
+    } else if (
+      callPocketRequired &&
+      calledPocket !== null &&
+      eightPocketIndex !== null &&
+      calledPocket !== eightPocketIndex
+    ) {
+      // Called a pocket and the 8 went elsewhere: loss. (No call at
+      // all is NOT a loss — old clients never send one; see above.)
+      shooterLoses = true;
+      endReason = 'wrong-pocket';
     } else if (foul || !shooterOnEight) {
       shooterLoses = true;
       endReason = foul ? 'eight-foul' : 'early-eight';
@@ -533,6 +577,27 @@ function poolAnalyzeShot(opts) {
       endReason = 'eight';
     }
   }
+
+  // Call-pocket on a non-8 shot: when a call is required and at least
+  // one ball dropped, the called pocket must have received a ball —
+  // otherwise it is a foul (turn passes with ball in hand). No call
+  // sent = no adjudication (old clients). No pot = no violation.
+  if (
+    !shooterWins &&
+    !shooterLoses &&
+    callPocketRequired &&
+    pocketed.length &&
+    !foulReason
+  ) {
+    if (calledPocket !== null && !pocketedPockets.includes(calledPocket)) {
+      foulReason = 'wrong-pocket';
+    }
+  }
+  // Recomputed AFTER the call-pocket check: unlike the client's local
+  // engine, which captures `foul` before that check (stale), the
+  // server lets a wrong-pocket foul count for group assignment and for
+  // shooterContinues below.
+  foul = foulReason !== null;
 
   // Group assignment: only on a legal (non-foul) non-break shot, from
   // the first non-8 ball pocketed, and only while the table is open.
@@ -564,6 +629,7 @@ function poolAnalyzeShot(opts) {
     foul,
     foulReason,
     eightPocketed,
+    eightPocketIndex,
     shooterWins,
     shooterLoses,
     endReason,
