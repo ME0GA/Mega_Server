@@ -11,8 +11,10 @@
 // balls (solids 1-7, 8-ball, stripes 9-15) + cue ball. Standard triangle
 // rack, apex on the foot spot, 8-ball in the center, one corner solid +
 // one corner stripe. Break: balls pocketed on the break do NOT assign
-// groups; 8-ball on the break = the breaker wins immediately; scratch on
-// the break = foul, ball in hand for the opponent anywhere on the table.
+// groups, and a legal pot on the break keeps the breaker at the table;
+// 8-ball on a LEGAL break = the breaker wins immediately (a break that
+// pots the 8 and fouls is a loss); scratch on the break = foul, ball in
+// hand for the opponent anywhere on the table.
 // Open table until a player legally pockets a ball of one group (not on
 // the break). Legal shot: cue ball must FIRST contact a ball of your
 // group (any ball except the 8 on an open table; the 8 when on the 8),
@@ -485,9 +487,9 @@ function poolSimulate(start, opts) {
 /// CALL-POCKET (server rule — mirrors the client's pool_engine.dart
 /// except for the no-call case): potting the 8 in any pocket other than
 /// the called one is a LOSS ('wrong-pocket'); potting a ball with no
-/// ball at all in the called pocket is a foul ('wrong-pocket') when the
-/// variant is on. A MISSING call is NOT punished: old clients never
-/// send one, so no-call keeps the legacy ruling (8 sunk legally =
+/// ball of your own in the called pocket is a foul ('wrong-pocket')
+/// when the variant is on. A MISSING call is NOT punished: old clients
+/// never send one, so no-call keeps the legacy ruling (8 sunk legally =
 /// win). A cheating client can dodge adjudication by omitting the call
 /// — accepted pre-Blaze; the honest client always sends it, because
 /// its UI blocks shooting on the 8 until a pocket is called.
@@ -556,9 +558,16 @@ function poolAnalyzeShot(opts) {
     shooterLoses = true;
     endReason = 'eight-off-table';
   } else if (eightPocketed) {
-    if (isBreak) {
+    if (isBreak && !foul) {
+      // A LEGAL break that drops the 8 wins (Miniclip variant, kept on
+      // purpose). A break that drops the 8 AND fouls is not a win:
+      // potting the 8 on a foul shot is a loss, break included — the
+      // scratch (or cue off the table, or a jumped ball) decides it.
       shooterWins = true;
       endReason = 'break-eight';
+    } else if (isBreak) {
+      shooterLoses = true;
+      endReason = 'eight-foul';
     } else if (
       callPocketRequired &&
       calledPocket !== null &&
@@ -582,6 +591,13 @@ function poolAnalyzeShot(opts) {
   // one ball dropped, the called pocket must have received a ball —
   // otherwise it is a foul (turn passes with ball in hand). No call
   // sent = no adjudication (old clients). No pot = no violation.
+  //
+  // The call is ball-and-pocket, not pocket-only: when the shooter has
+  // a group, a ball of THEIR group has to drop in the called pocket.
+  // The opponent's ball in the called pocket does not satisfy the call
+  // (and must not keep the shooter at the table). On an open table any
+  // non-8 ball in the called pocket counts — the call carries only a
+  // pocket index, so there is no ball to match against yet.
   if (
     !shooterWins &&
     !shooterLoses &&
@@ -589,14 +605,26 @@ function poolAnalyzeShot(opts) {
     pocketed.length &&
     !foulReason
   ) {
-    if (calledPocket !== null && !pocketedPockets.includes(calledPocket)) {
-      foulReason = 'wrong-pocket';
+    let callMet = false;
+    if (calledPocket === null) {
+      // No call sent: not adjudicated (old clients never send one).
+      callMet = true;
+    } else {
+      for (let i = 0; i < pocketed.length; i++) {
+        const n = pocketed[i];
+        if (n === 8) continue;
+        const pocket = i < pocketedPockets.length ? pocketedPockets[i] : -1;
+        if (pocket !== calledPocket) continue;
+        if (shooterGroup === null || poolGroupOfBall(n) === shooterGroup) {
+          callMet = true;
+          break;
+        }
+      }
     }
+    if (!callMet) foulReason = 'wrong-pocket';
   }
-  // Recomputed AFTER the call-pocket check: unlike the client's local
-  // engine, which captures `foul` before that check (stale), the
-  // server lets a wrong-pocket foul count for group assignment and for
-  // shooterContinues below.
+  // Recomputed AFTER the call-pocket check so a wrong-pocket foul on a
+  // non-8 shot ends the turn and blocks group assignment.
   foul = foulReason !== null;
 
   // Group assignment: only on a legal (non-foul) non-break shot, from
@@ -622,6 +650,12 @@ function poolAnalyzeShot(opts) {
       shooterContinues = pocketed.some(
         (n) => poolGroupOfBall(n) === effectiveGroup,
       );
+    } else {
+      // Still an open table after a legal pot: that is the break (pots
+      // on the break never assign groups), and a legal break pot keeps
+      // the breaker at the table. Every other open-table pot assigns a
+      // group above, so it does not reach this branch.
+      shooterContinues = pocketed.some((n) => n !== 8);
     }
   }
 

@@ -280,6 +280,11 @@ function createPoolOnline(io, deps = {}) {
       venueId: match.venueId,
       yourSeat: match.players[0] === me ? 0 : 1,
       isAi: false,
+      // The real 8-ball turn rule is on for this match: a legal pot of
+      // your own ball keeps you at the table. The client only holds the
+      // turn when it sees this flag, so an older server that flips
+      // turnUid after every shot keeps working with a newer client.
+      continuesOnPot: true,
     });
     entry.socket.emit('pool:matched', payloadFor(entry.uid, other.uid));
     other.socket.emit('pool:matched', payloadFor(other.uid, entry.uid));
@@ -722,8 +727,7 @@ function createPoolOnline(io, deps = {}) {
             if (Number.isInteger(ball) && ball >= 0 && ball <= 15 && Number.isInteger(pocket) && pocket >= 0 && pocket < 6) pocketedIn[ball] = pocket;
           }
         }
-        const pocketedIds = balls.filter((b) => b.potted === true).map((b) => b.id);
-        const eightPocket = pocketedIn[8] !== undefined ? pocketedIn[8] : null;
+        const pocketedIds = balls.filter((b) => b.potted === true).map((b) => b.id);        const eightPocket = pocketedIn[8] !== undefined ? pocketedIn[8] : null;
         let foul = String(data.foul || '');
         let eightWrongPocket = false;
         if (calledPocket !== null && eightPocket !== null) {
@@ -735,6 +739,20 @@ function createPoolOnline(io, deps = {}) {
           const onlyEight = pocketedIds.length === 1 && pocketedIds[0] === 8;
           if (!inCalled && !onlyEight) foul = 'wrong-pocket';
         }
+        // Real 8-ball turn rule: the shooter keeps the table only when
+        // they report a legal pot of one of their own balls. This path
+        // does not track groups (the shooter's device runs the physics
+        // and the rules — see the trust model), so the ruling travels
+        // with the shot: the server applies it to its own turn check and
+        // relays it so both clients agree. The one thing the server can
+        // check for itself is that something actually dropped: a shot
+        // with no potted ball and no foul can never keep the turn.
+        const pottedSomething = pocketedIds.some((id) => id !== 8);
+        const continues =
+          data.continues === true &&
+          !foul &&
+          !eightWrongPocket &&
+          pottedSomething;
         const packet = {
           matchId: match.id,
           fromUid: guestId,
@@ -747,6 +765,10 @@ function createPoolOnline(io, deps = {}) {
           calledPocket,
           pocketedIn,
           callPocketAllShots: callAll,
+          // Turn ruling, decided before the relay so both clients and
+          // the server's turn check agree: the shooter keeps the table
+          // only when they say they potted one of their own legally.
+          continues,
         };
         const otherUid = match.players.find((u) => u !== guestId);
         if (otherUid) emitToUid(otherUid, 'pool:shot', packet);
@@ -754,14 +776,15 @@ function createPoolOnline(io, deps = {}) {
           const s = io.sockets.sockets.get(sid);
           if (s && s !== socket) s.emit('pool:spectateShot', packet);
         }
-        // Next turn goes to the opponent (the client also knows this;
-        // the server is the authority if they disagree). A wrong-pocket
-        // 8 ends the match instead — the shooter loses immediately.
+        // Next turn: the shooter keeps it on a legal pot of their own
+        // ball (the real 8-ball rule), otherwise it goes to the
+        // opponent. A wrong-pocket 8 ends the match instead — the
+        // shooter loses immediately.
         if (eightWrongPocket) {
           endMatch(match, otherUid || '', 'wrong-pocket');
           return;
         }
-        match.turnUid = otherUid || match.turnUid;
+        match.turnUid = continues ? guestId : (otherUid || match.turnUid);
       } catch (e) {
         console.error('pool:shot error:', e && e.message ? e.message : e);
       }
