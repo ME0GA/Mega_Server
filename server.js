@@ -10,6 +10,7 @@ const createTileMatchOnline = require('./tileMatchOnline');
 const createUnoOnline = require('./unoOnline');
 const createChessOnline = require('./chessOnline');
 const createPoolOnline = require('./poolOnline');
+const createGhamzaOnline = require('./ghamzaOnline');
 const createPartyGames = require('./partyGames');
 const { attachPush } = require('./push');
 // KIVOO_SECFIX S6: isGuest + reverifySocket + refreshIdentity gate
@@ -26,6 +27,7 @@ const GAME_NAME_AR = {
   Chess: 'شطرنج',
   UNO: 'أونو',
   'Tile Match': 'مباراة البلاطات',
+  Ghamza: 'غمزة',
   Jackaroo: 'جاكارو',
 };
 
@@ -862,6 +864,18 @@ const unoOnline = createUnoOnline(io, {
     if (room) room.status = 'lobby';
   },
 });
+// Ghamza room state on the server. Same wiring as UNO: the engine is
+// authoritative — server.js starts it from launchGame / startGame, leaves
+// and disconnects feed it, and attach() serves the client intents
+// (ghamzaSync / ghamzaWink / ghamzaUndo / ghamzaAccuseStart /
+// ghamzaAccusePick / ghamzaAccuseCancel / ghamzaLeave / ghamzaRematch).
+// A rematch sends the game-room lobby back to 'lobby' through onRematch.
+const ghamzaOnline = createGhamzaOnline(io, {
+  onRematch: (code) => {
+    const room = rooms[code];
+    if (room) room.status = 'lobby';
+  },
+});
 const tileMatchOnline = createTileMatchOnline(io, {
   // Tile Match can be launched from a voice room or from a plain game room
   // (createRoom/startGame): both can ask for a rematch lobby.
@@ -904,6 +918,7 @@ io.on('connection', (socket) => {
   unoOnline.attach(socket);
   chessOnline.attach(socket);
   poolOnline.attach(socket);
+  ghamzaOnline.attach(socket);
   partyGames.attach(socket);
 
   // --- 0. إنشاء وإرسال Player ID فريد للعميل عند الاتصال ---
@@ -1548,6 +1563,12 @@ io.on('connection', (socket) => {
       if (!isHostSocket(socket, room) && member.isCoHost !== true) return;
       const preparedGame = String(data.gameType || room.gameType || 'Quiz Game');
       room.gameType = preparedGame;
+      // Ghamza host options (killerCount, roundMinutes) travel with the
+      // prepare step, so launchGame finds them on the room even when the
+      // launch itself carries no options.
+      if (data.gameOptions && typeof data.gameOptions === 'object') {
+        room.gameOptions = data.gameOptions;
+      }
       room.preparedGame = {
         gameType: preparedGame,
         maxPlayers: Number(data.maxPlayers) || room.maxMembers
@@ -1565,6 +1586,11 @@ io.on('connection', (socket) => {
         return socket.emit('voiceRoomError', 'المالك أو المساعد فقط يستطيع بدء اللعبة');
       }
       room.gameType = String(data.gameType || room.gameType || 'Quiz Game');
+      // A launch may carry the host's options itself (the lobby sends them
+      // with Start); they win over whatever prepareGame stored.
+      if (data.gameOptions && typeof data.gameOptions === 'object') {
+        room.gameOptions = data.gameOptions;
+      }
       if (room.gameType === 'Quiz Game') {
         rooms[roomCode] = {
           host: room.host,
@@ -1612,6 +1638,15 @@ io.on('connection', (socket) => {
       if (room.gameType === 'UNO') {
         const started = unoOnline.start(roomCode, room.members);
         if (!started.ok) return socket.emit('error', startRefused(room, 'needPlayers', 2, 8));
+      }
+      // KIVOO_GHAMZA_SERVER: the server deals the Ghamza roles here, before
+      // voiceRoomGameStarted tells the clients to open the game. The host's
+      // options (killerCount, roundMinutes) come from room.gameOptions,
+      // stored by prepareGame / launchGame. A refused start leaves no
+      // engine room behind.
+      if (room.gameType === 'Ghamza') {
+        const started = ghamzaOnline.start(roomCode, room.members, room.gameOptions || {});
+        if (!started.ok) return socket.emit('error', startRefused(room, 'needPlayers', 4, 16));
       }
       if (room.gameType === 'Tile Match') {
         tileMatchOnline.start(roomCode, room.members);
@@ -1693,8 +1728,11 @@ io.on('connection', (socket) => {
       venueId: data.venueId || '',
       gameOptions: data.gameOptions || {},
       // KIVOO_SECFIX S6: clamp maxPlayers to the allowed values — the
-      // client used to choose it freely.
-      maxPlayers: Math.min(Math.max(Number(data.maxPlayers) || 4, 2), 8),
+      // client used to choose it freely. Ghamza tables hold up to 16
+      // (its own min is 4); every other game keeps the 2..8 clamp.
+      maxPlayers: (data.gameType === 'Ghamza'
+        ? Math.min(Math.max(Number(data.maxPlayers) || 4, 4), 16)
+        : Math.min(Math.max(Number(data.maxPlayers) || 4, 2), 8)),
       allowChat: data.allowChat ?? true,
       allowMic: data.allowMic ?? false,
       isPublic: data.isPublic ?? true,
@@ -1798,6 +1836,7 @@ io.on('connection', (socket) => {
     chessOnline.leave(roomCode, socket);
     partyGames.leave(roomCode, socket);
     unoOnline.leaveRoom(socket, roomCode);
+    ghamzaOnline.leaveRoom(socket, roomCode);
     const room = rooms[roomCode];
     if (room) {
       socket.leave(roomCode);
@@ -1888,6 +1927,22 @@ io.on('connection', (socket) => {
       return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
     }
 
+    // KIVOO_GHAMZA_SERVER: same shape as the UNO branch above. The host's
+    // options arrive with the startGame data (the lobby sends them with
+    // Start) or were stored on the room at creation; the start data wins.
+    if (room.gameType === 'Ghamza') {
+      const started = ghamzaOnline.start(
+        roomCode,
+        room.players,
+        (data.gameOptions && typeof data.gameOptions === 'object')
+          ? data.gameOptions
+          : (room.gameOptions || {}),
+      );
+      if (!started.ok) return socket.emit('error', startRefused(room, 'needPlayers', 4, 16));
+      room.status = 'playing';
+      return io.to(roomCode).emit('gameStarted', { roomCode, gameType: room.gameType });
+    }
+
     room.status = 'playing';
     room.currentQuestionIndex = 0;
     room.questions = [...sampleQuestions];
@@ -1940,6 +1995,7 @@ io.on('connection', (socket) => {
     chessOnline.disconnect(socket);
     partyGames.disconnect(socket);
     unoOnline.disconnect(socket);
+    ghamzaOnline.disconnect(socket);
     if (socket.playerId) usedPlayerIds.delete(socket.playerId);
     removeVoiceMember(socket, socket.voiceRoomCode);
     for (const code in rooms) {
