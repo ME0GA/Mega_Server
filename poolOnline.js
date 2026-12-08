@@ -91,7 +91,9 @@ const MAX_CLUB_MEMBERS = 30;
 const MINIGAME_FREE_SPINS_PER_DAY = 1;
 const MINIGAME_FREE_CARDS_PER_DAY = 3;
 const MINIGAME_PAID_SPIN_COINS = 100;
-const MINIGAME_TILES = 12;
+// Muse's card is three slots with one prize on it, so the server deals three
+// tiles and every one of them is the symbol that paid.
+const MINIGAME_TILES = 3;
 
 // Muse's wheel: 50 / 100 / 250 / 500 / 1,000 and a gold jackpot. The weights
 // are ours: the jackpot is the rare segment and the small ones carry most of
@@ -142,22 +144,12 @@ function weightedPick(table) {
   return table[table.length - 1];
 }
 
-/// A 12-tile card with the winner on exactly three tiles and no other symbol
-/// on three, so the card pays one prize and the player has nothing to choose.
+/// Muse's card: three slots and one prize. All three tiles carry the symbol
+/// that paid, and the reply also says which tiles paid, so the client can mark
+/// them instead of inferring the win from the tiles it happens to draw.
 function buildScratchBoard(winnerId) {
-  const others = MINIGAME_SCRATCH.map((s) => s.id).filter((id) => id !== winnerId);
-  const filler = [];
-  for (const id of others) filler.push(id, id);
-  while (filler.length > MINIGAME_TILES - 3) {
-    filler.splice(crypto.randomInt(0, filler.length), 1);
-  }
-  const spots = new Set();
-  while (spots.size < 3) spots.add(crypto.randomInt(0, MINIGAME_TILES));
   const board = [];
-  let next = 0;
-  for (let i = 0; i < MINIGAME_TILES; i++) {
-    board.push(spots.has(i) ? winnerId : filler[next++]);
-  }
+  for (let i = 0; i < MINIGAME_TILES; i++) board.push(winnerId);
   return board;
 }
 
@@ -618,8 +610,12 @@ function createPoolOnline(io, deps = {}) {
           doc.netCoins += winner.coins || 0;
           doc.netCash += winner.cash || 0;
           if (winner.freeSpins) doc.bankedSpins += winner.freeSpins;
+          const tiles = buildScratchBoard(winner.id);
           return {
-            tiles: buildScratchBoard(winner.id),
+            tiles,
+            // The tiles that paid. With one prize on a three-slot card that is
+            // all of them, and saying so keeps the client from guessing.
+            winningIndices: tiles.map((_, i) => i),
             prize: {
               id: winner.id,
               coins: winner.coins || 0,

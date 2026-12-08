@@ -80,6 +80,7 @@ function ask(c, kind, data) {
 }
 
 const WHEEL_AMOUNTS = [50, 100, 250, 500, 1000, 5000];
+const MINIGAME_PRIZES = ['coins_100', 'coins_250', 'coins_500', 'coins_1000', 'free_spin', 'cash_5'];
 
 (async () => {
   // --- the state the client draws from ---------------------------------------
@@ -214,19 +215,17 @@ const WHEEL_AMOUNTS = [50, 100, 250, 500, 1000, 5000];
   });
 
   // --- the scratch card ------------------------------------------------------
-  await ok('a card has one winning symbol, pays it, and cannot be chosen', async () => {
+  await ok('a card is three slots, one prize, and says which tiles paid', async () => {
     const srv = await startServer({ uidOf: (s) => (s.handshake.auth && s.handshake.auth.uid) || '', isGuest: (s) => !(s.handshake.auth && s.handshake.auth.uid), minigameStore: memoryStore() });
     const c = await connect(srv.port, 'u7');
     for (let i = 0; i < 3; i += 1) {
-      const res = await ask(c, 'scratch', { tiles: ['coins_1000', 'coins_1000', 'coins_1000'], prize: { id: 'coins_1000', coins: 1000 } });
+      const res = await ask(c, 'scratch', { tiles: ['coins_1000', 'coins_1000', 'coins_1000'], prize: { id: 'coins_1000', coins: 1000 }, winningIndices: [0, 1, 2] });
       assert.strictEqual(res.ok, true, 'scratch failed: ' + res.error);
       const tiles = res.data.tiles;
-      assert.strictEqual(tiles.length, 12, 'a card is 12 tiles');
-      const counts = {};
-      for (const t of tiles) counts[t] = (counts[t] || 0) + 1;
-      const three = Object.keys(counts).filter((id) => counts[id] >= 3);
-      assert.strictEqual(three.length, 1, 'exactly one symbol may reach three: ' + JSON.stringify(counts));
-      assert.strictEqual(three[0], res.data.prize.id, 'the prize must be the symbol that reached three');
+      assert.strictEqual(tiles.length, 3, 'Muse\'s card is three slots');
+      assert.ok(tiles.every((t) => t === res.data.prize.id), 'every slot carries the symbol that paid');
+      assert.deepStrictEqual(res.data.winningIndices, [0, 1, 2], 'the reply must name the tiles that paid');
+      assert.ok(MINIGAME_PRIZES.indexOf(res.data.prize.id) !== -1, 'the prize must be from the table: ' + res.data.prize.id);
       assert.strictEqual(res.data.state.freeCardsLeft, 2 - i, 'each card spends one daily play');
     }
     const refused = await ask(c, 'scratch');
