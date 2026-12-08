@@ -91,6 +91,8 @@ const MAX_CLUB_MEMBERS = 30;
 const MINIGAME_FREE_SPINS_PER_DAY = 1;
 const MINIGAME_FREE_CARDS_PER_DAY = 3;
 const MINIGAME_PAID_SPIN_COINS = 100;
+// Muse's empty state offers a paid card as well as a paid spin.
+const MINIGAME_PAID_CARD_COINS = 50;
 // Muse's card is three slots with one prize on it, so the server deals three
 // tiles and every one of them is the symbol that paid.
 const MINIGAME_TILES = 3;
@@ -302,6 +304,7 @@ function createPoolOnline(io, deps = {}) {
       bankedSpins: doc.bankedSpins,
       freeCardsLeft: Math.max(0, MINIGAME_FREE_CARDS_PER_DAY - doc.cardsUsed),
       paidSpinCost: MINIGAME_PAID_SPIN_COINS,
+      paidCardCost: MINIGAME_PAID_CARD_COINS,
       // What the server stands behind: the net these two games have moved for
       // this uid. The wallet balance itself is still the device's.
       balance: { coins: doc.netCoins, cash: doc.netCash },
@@ -601,18 +604,24 @@ function createPoolOnline(io, deps = {}) {
       }
       case 'scratch': {
         if (isGuest(socket)) return reply(false, { error: 'login-required' });
+        // Same rule as the wheel: the client may only say it is paying.
+        const wantsPaid = data.paid === true;
         withMinigameDoc(uid, async (doc, now) => {
+          let charged = 0;
           if (doc.cardsUsed >= MINIGAME_FREE_CARDS_PER_DAY) {
-            return { refused: 'no-cards', state: minigameStatePayload(doc, now) };
+            if (!wantsPaid) return { refused: 'no-cards', state: minigameStatePayload(doc, now) };
+            charged = MINIGAME_PAID_CARD_COINS;
+          } else {
+            doc.cardsUsed += 1;
           }
-          doc.cardsUsed += 1;
           const winner = weightedPick(MINIGAME_SCRATCH);
-          doc.netCoins += winner.coins || 0;
+          doc.netCoins += (winner.coins || 0) - charged;
           doc.netCash += winner.cash || 0;
           if (winner.freeSpins) doc.bankedSpins += winner.freeSpins;
           const tiles = buildScratchBoard(winner.id);
           return {
             tiles,
+            chargedCoins: charged,
             // The tiles that paid. With one prize on a three-slot card that is
             // all of them, and saying so keeps the client from guessing.
             winningIndices: tiles.map((_, i) => i),

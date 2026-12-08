@@ -237,6 +237,30 @@ const MINIGAME_PRIZES = ['coins_100', 'coins_250', 'coins_500', 'coins_1000', 'f
     await srv.close();
   });
 
+  await ok('a paid card costs the server\'s 50 and says so', async () => {
+    const srv = await startServer({ uidOf: (s) => (s.handshake.auth && s.handshake.auth.uid) || '', isGuest: (s) => !(s.handshake.auth && s.handshake.auth.uid), minigameStore: memoryStore() });
+    const c = await connect(srv.port, 'u9');
+    const state = await ask(c, 'scratchState');
+    assert.strictEqual(state.data.paidCardCost, 50, 'the paid card price must come from the server');
+    let last = null;
+    for (let i = 0; i < 3; i += 1) last = await ask(c, 'scratch');
+    assert.strictEqual(last.data.state.freeCardsLeft, 0);
+    // The client tries to set the price and the counters: neither may matter.
+    const paid = await ask(c, 'scratch', { paid: true, chargedCoins: 0, paidCardCost: 1 });
+    assert.strictEqual(paid.ok, true, 'a paid card must work: ' + paid.error);
+    assert.strictEqual(paid.data.chargedCoins, 50, 'the paid card costs what the server says');
+    assert.strictEqual(
+      paid.data.state.balance.coins,
+      last.data.state.balance.coins + (paid.data.prize.coins || 0) - 50,
+      'the balance must move by the prize minus the price',
+    );
+    const free = await ask(c, 'scratch');
+    assert.strictEqual(free.ok, false, 'without paying there is no fourth card');
+    assert.strictEqual(free.error, 'no-cards');
+    c.close();
+    await srv.close();
+  });
+
   // --- two spins landing together -------------------------------------------
   await ok('two spins at once cannot both spend the last free spin', async () => {
     const srv = await startServer({ uidOf: (s) => (s.handshake.auth && s.handshake.auth.uid) || '', isGuest: (s) => !(s.handshake.auth && s.handshake.auth.uid), minigameStore: memoryStore() });
