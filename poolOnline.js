@@ -122,7 +122,7 @@ function createPoolOnline(io, deps = {}) {
   });
   const isGuest = deps.isGuest || ((socket) => uidOf(socket) === '');
 
-  // uid -> { uid, name, trophies, vipPoints, rushPoints, cheersReceived,
+  // uid -> { uid, name, trophies, level, vipPoints, rushPoints, cheersReceived,
   //   cheersSent, friends:Set, requests:[{id, fromUid, fromName}],
   //   inbox:[gift], clubId, status, lastSeenMs, country }
   const users = new Map();
@@ -137,7 +137,7 @@ function createPoolOnline(io, deps = {}) {
   const matches = new Map();
   // challengeId -> { id, fromUid, toUid, venueId, entryFee }
   const challenges = new Map();
-  // clubId -> { id, name, members:Set<uid>, league, questProgress,
+  // clubId -> { id, name, members:Set<uid>, roles:Map<uid,role>, league, questProgress,
   //   questTarget, chat:[{fromUid, fromName, text, at}], relegatedWeek }
   const clubs = new Map();
   // recent results for the Activity tab: [{ text, at }]
@@ -151,6 +151,10 @@ function createPoolOnline(io, deps = {}) {
         uid,
         name: cleanName(name, 'Player'),
         trophies: 0,
+        // Client-reported, display-only: the club member row prints it. It is
+        // NOT authoritative and must never feed coins, payouts or a match
+        // result. A trustworthy level would need server-side XP.
+        level: 1,
         vipPoints: 0,
         rushPoints: 0,
         cheersReceived: 0,
@@ -226,6 +230,25 @@ function createPoolOnline(io, deps = {}) {
       }
       for (const club of list) club.questProgress = 0;
     }
+  }
+
+  // A club must never end up with two leaders or none. Create makes one,
+  // join adds members, leave hands the badge on, and this heals anything
+  // that still slips through.
+  function ensureLeader(club) {
+    const leaders = [...club.roles.values()].filter((r) => r === 'leader');
+    if (leaders.length === 1) return;
+    if (leaders.length > 1) {
+      let kept = false;
+      for (const [memberUid, role] of club.roles) {
+        if (role !== 'leader') continue;
+        if (!kept) { kept = true; continue; }
+        club.roles.set(memberUid, 'member');
+      }
+      return;
+    }
+    const first = club.members.values().next().value;
+    if (first) club.roles.set(first, 'leader');
   }
 
   function clubPublic(club, myUid) {
@@ -446,6 +469,43 @@ function createPoolOnline(io, deps = {}) {
           chat: club.chat.slice(-50),
         });
       }
+      case 'clubMembers': {
+        const me = needUser();
+        if (!me) return;
+        const club = clubs.get(String(data.clubId || me.clubId || ''));
+        if (!club) return reply(false, { error: 'club-not-found' });
+        ensureLeader(club);
+        const pageSize = Math.max(1, Math.min(50, isInt(data.pageSize) ? data.pageSize : 20));
+        const page = Math.max(0, isInt(data.page) ? data.page : 0);
+        const uids = [...club.members];
+        const slice = uids.slice(page * pageSize, (page + 1) * pageSize);
+        // Only what the member row draws: name, level, trophies, role, online.
+        const members = slice.map((memberUid) => {
+          const u = users.get(memberUid) || null;
+          return {
+            uid: memberUid,
+            name: u ? u.name : '',
+            level: u ? u.level : 0, // client-reported, display only
+            trophies: u ? u.trophies : 0,
+            role: club.roles.get(memberUid) || 'member',
+            online: !!(u && u.status === 'online'),
+          };
+        });
+        return reply(true, {
+          clubId: club.id,
+          members,
+          page,
+          pageSize,
+          total: uids.length,
+          hasMore: (page + 1) * pageSize < uids.length,
+        });
+      }
+      case 'profile': {
+        const me = needUser();
+        if (!me) return;
+        if (isInt(data.level)) me.level = Math.max(1, Math.min(999, data.level));
+        return reply(true, { level: me.level, trophies: me.trophies });
+      }
       case 'vip': {
         const me = needUser();
         if (!me) return;
@@ -557,6 +617,8 @@ function createPoolOnline(io, deps = {}) {
           id,
           name,
           members: new Set([uid]),
+          // Exactly one leader: whoever created it. Everyone after is a member.
+          roles: new Map([[uid, 'leader']]),
           league: 'Bronze',
           questProgress: 0,
           questTarget: CLUB_QUEST_TARGET,
@@ -575,6 +637,7 @@ function createPoolOnline(io, deps = {}) {
         if (!club) return reply(false, { error: 'club-not-found' });
         if (club.members.size >= MAX_CLUB_MEMBERS) return reply(false, { error: 'club-full' });
         club.members.add(uid);
+        club.roles.set(uid, 'member');
         me.clubId = club.id;
         return reply(true, { club: clubPublic(club, uid) });
       }
@@ -583,9 +646,19 @@ function createPoolOnline(io, deps = {}) {
         if (!me) return;
         const club = me.clubId ? clubs.get(me.clubId) : null;
         if (!club) return reply(false, { error: 'not-in-club' });
+        const wasLeader = club.roles.get(uid) === 'leader';
         club.members.delete(uid);
+        club.roles.delete(uid);
         me.clubId = '';
-        if (club.members.size === 0) clubs.delete(club.id);
+        if (club.members.size === 0) {
+          clubs.delete(club.id);
+          return reply(true, {});
+        }
+        // A club always has a leader: the longest-standing member takes over.
+        if (wasLeader) {
+          const next = club.members.values().next().value;
+          if (next) club.roles.set(next, 'leader');
+        }
         return reply(true, {});
       }
       default:

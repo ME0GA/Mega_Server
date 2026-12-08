@@ -4,7 +4,7 @@
   "description": "",
   "main": "server.js",
   "scripts": {
-    "test": "node uno.test.js && node ghamzaOnline.test.js && node test/pool_rules.test.js"
+    "test": "node uno.test.js && node ghamzaOnline.test.js && node test/pool_rules.test.js && node test/pool_club_members.test.js"
   },
   "keywords": [],
   "author": "",
