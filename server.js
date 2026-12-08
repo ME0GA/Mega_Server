@@ -851,7 +851,7 @@ function endGame(roomCode) {
 }
 
 const chessOnline = createChessOnline(io);
-const poolOnline = createPoolOnline(io, { uidOf, isGuest });
+const poolOnline = createPoolOnline(io, { uidOf, isGuest, getAdmin });
 const partyGames = createPartyGames(io);
 // UNO room state on the server. Step 2: the engine is authoritative —
 // server.js starts it from startGame / launchGame, leaves and disconnects

@@ -78,6 +78,130 @@ const MAX_CHAT_LEN = 120;
 const MAX_NAME_LEN = 30;
 const MAX_CLUB_NAME_LEN = 24;
 const MAX_CLUB_MEMBERS = 30;
+
+// ---------------------------------------------------------------------------
+// Minigames: the wheel and the scratch card
+// ---------------------------------------------------------------------------
+// The server owns everything a payout depends on: the segment table, the
+// prize table, the outcome, the daily free counts, the banked spins and the
+// UTC day those counters belong to. A request carries none of that. The
+// wallet balance itself stays on the device (the pool wallet is local until
+// Blaze), so a reply also carries the net coins/cash these games have moved
+// for that uid: the number the server stands behind.
+const MINIGAME_FREE_SPINS_PER_DAY = 1;
+const MINIGAME_FREE_CARDS_PER_DAY = 3;
+const MINIGAME_PAID_SPIN_COINS = 100;
+const MINIGAME_TILES = 12;
+
+// Muse's wheel: 50 / 100 / 250 / 500 / 1,000 and a gold jackpot. The weights
+// are ours: the jackpot is the rare segment and the small ones carry most of
+// the probability. The jackpot amount is the one number she has not given.
+const MINIGAME_WHEEL = [
+  { id: 'seg50', coins: 50, weight: 30 },
+  { id: 'seg100', coins: 100, weight: 25 },
+  { id: 'seg250', coins: 250, weight: 20 },
+  { id: 'seg500', coins: 500, weight: 14 },
+  { id: 'seg1000', coins: 1000, weight: 8 },
+  { id: 'jackpot', coins: 5000, weight: 3 },
+];
+
+// The card: three of a kind wins that symbol's prize. Same symbols the client
+// already ships in pool_scratch.dart, so the two cannot disagree about what a
+// card pays.
+const MINIGAME_SCRATCH = [
+  { id: 'coins_100', coins: 100, weight: 26 },
+  { id: 'coins_250', coins: 250, weight: 20 },
+  { id: 'coins_500', coins: 500, weight: 14 },
+  { id: 'coins_1000', coins: 1000, weight: 6 },
+  { id: 'free_spin', coins: 0, freeSpins: 1, weight: 16 },
+  { id: 'cash_5', coins: 0, cash: 5, weight: 18 },
+];
+
+function utcDayKey(date) {
+  const d = date instanceof Date ? date : new Date(date);
+  return d.getUTCFullYear() + '-' +
+    String(d.getUTCMonth() + 1).padStart(2, '0') + '-' +
+    String(d.getUTCDate()).padStart(2, '0');
+}
+
+/// When the daily free spin and the daily cards come back: the next UTC
+/// midnight. Fixed by the clock, so a client can predict it and still not
+/// move it.
+function nextUtcMidnightMs(date) {
+  const d = date instanceof Date ? date : new Date(date);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0);
+}
+
+function weightedPick(table) {
+  const total = table.reduce((n, e) => n + e.weight, 0);
+  let roll = crypto.randomInt(0, total);
+  for (const entry of table) {
+    if (roll < entry.weight) return entry;
+    roll -= entry.weight;
+  }
+  return table[table.length - 1];
+}
+
+/// A 12-tile card with the winner on exactly three tiles and no other symbol
+/// on three, so the card pays one prize and the player has nothing to choose.
+function buildScratchBoard(winnerId) {
+  const others = MINIGAME_SCRATCH.map((s) => s.id).filter((id) => id !== winnerId);
+  const filler = [];
+  for (const id of others) filler.push(id, id);
+  while (filler.length > MINIGAME_TILES - 3) {
+    filler.splice(crypto.randomInt(0, filler.length), 1);
+  }
+  const spots = new Set();
+  while (spots.size < 3) spots.add(crypto.randomInt(0, MINIGAME_TILES));
+  const board = [];
+  let next = 0;
+  for (let i = 0; i < MINIGAME_TILES; i++) {
+    board.push(spots.has(i) ? winnerId : filler[next++]);
+  }
+  return board;
+}
+
+function emptyMinigameDoc(day) {
+  return {
+    v: 1,
+    day,
+    spinsUsed: 0,
+    cardsUsed: 0,
+    bankedSpins: 0,
+    netCoins: 0,
+    netCash: 0,
+    updatedAt: 0,
+  };
+}
+
+/// A store that forgets: the shape the rest of the server has, where every
+/// counter lives in memory. It exists so the tests can show what a redeploy
+/// costs, and so the server still runs without a Firestore credential.
+function createMemoryMinigameStore() {
+  const docs = new Map();
+  return {
+    durable: false,
+    async load(uid) { return docs.get(uid) || null; },
+    async save(uid, doc) { docs.set(uid, doc); },
+  };
+}
+
+/// Firestore, written only by this server: one document per uid under
+/// pool_minigame_counters. Durable, so a redeploy does not hand every player
+/// their free spin back.
+function createFirestoreMinigameStore(admin) {
+  const collection = admin.firestore().collection('pool_minigame_counters');
+  return {
+    durable: true,
+    async load(uid) {
+      const snap = await collection.doc(uid).get();
+      return snap.exists ? snap.data() : null;
+    },
+    async save(uid, doc) {
+      await collection.doc(uid).set(doc);
+    },
+  };
+}
 const CLUB_QUEST_TARGET = 100;
 const VIP_POINTS_PER_LEVEL = 1000;
 
@@ -140,6 +264,63 @@ function createPoolOnline(io, deps = {}) {
   // clubId -> { id, name, members:Set<uid>, roles:Map<uid,role>, league, questProgress,
   //   questTarget, chat:[{fromUid, fromName, text, at}], relegatedWeek }
   const clubs = new Map();
+  // Minigame counters: one document per uid, written only by this server.
+  // Firestore when the service account is configured, otherwise memory with
+  // a warning, because a redeploy that resets every cooldown is worse than a
+  // loud log line.
+  const minigameStore = (() => {
+    if (deps.minigameStore) return deps.minigameStore;
+    const admin = typeof deps.getAdmin === 'function' ? deps.getAdmin() : null;
+    if (admin) return createFirestoreMinigameStore(admin);
+    console.warn('pool minigames: no Firestore credential, counters are in memory and a redeploy resets them');
+    return createMemoryMinigameStore();
+  })();
+  // One write at a time per uid, so two spins landing together cannot read the
+  // same counter and both spend the last free spin.
+  const minigameLocks = new Map();
+
+  function withMinigameDoc(uid, fn) {
+    const previous = minigameLocks.get(uid) || Promise.resolve();
+    const next = previous.then(async () => {
+      const now = new Date();
+      const today = utcDayKey(now);
+      const stored = await minigameStore.load(uid);
+      const doc = Object.assign(emptyMinigameDoc(today), stored || {});
+      if (doc.day !== today) {
+        // A new UTC day: the daily counters go back to zero. The banked spins
+        // and the net totals are not daily and stay.
+        doc.day = today;
+        doc.spinsUsed = 0;
+        doc.cardsUsed = 0;
+      }
+      const out = await fn(doc, now);
+      doc.updatedAt = now.getTime();
+      await minigameStore.save(uid, doc);
+      return out;
+    });
+    minigameLocks.set(uid, next.catch(() => {}));
+    return next;
+  }
+
+  function minigameStatePayload(doc, now) {
+    return {
+      day: doc.day,
+      nextFreeAt: nextUtcMidnightMs(now),
+      freeSpinsLeft: Math.max(0, MINIGAME_FREE_SPINS_PER_DAY - doc.spinsUsed),
+      bankedSpins: doc.bankedSpins,
+      freeCardsLeft: Math.max(0, MINIGAME_FREE_CARDS_PER_DAY - doc.cardsUsed),
+      paidSpinCost: MINIGAME_PAID_SPIN_COINS,
+      // What the server stands behind: the net these two games have moved for
+      // this uid. The wallet balance itself is still the device's.
+      balance: { coins: doc.netCoins, cash: doc.netCash },
+      wheel: MINIGAME_WHEEL.map((seg) => ({ id: seg.id, coins: seg.coins })),
+      scratchSymbols: MINIGAME_SCRATCH.map((sym) => ({
+        id: sym.id, coins: sym.coins || 0, cash: sym.cash || 0, freeSpins: sym.freeSpins || 0,
+      })),
+      durable: !!minigameStore.durable,
+    };
+  }
+
   // recent results for the Activity tab: [{ text, at }]
   const activity = [];
   let lastRelegationWeek = weekNumber(new Date());
@@ -379,6 +560,82 @@ function createPoolOnline(io, deps = {}) {
         }));
         const me = uid ? users.get(uid) : null;
         return reply(true, { events: rotated, rushPoints: me ? me.rushPoints : 0 });
+      }
+      case 'spinState':
+      case 'scratchState': {
+        if (isGuest(socket)) return reply(false, { error: 'login-required' });
+        withMinigameDoc(uid, async (doc, now) => minigameStatePayload(doc, now))
+          .then((payload) => reply(true, payload))
+          .catch((e) => {
+            console.error('pool minigame state:', e && e.message ? e.message : e);
+            reply(false, { error: 'store-failed' });
+          });
+        return;
+      }
+      case 'spin': {
+        if (isGuest(socket)) return reply(false, { error: 'login-required' });
+        // The only thing a client may say about a spin is that it is paying.
+        // No segment, no amount and no counter is read from the request.
+        const wantsPaid = data.paid === true;
+        withMinigameDoc(uid, async (doc, now) => {
+          const freeLeft = MINIGAME_FREE_SPINS_PER_DAY - doc.spinsUsed;
+          let charged = 0;
+          if (freeLeft > 0) {
+            doc.spinsUsed += 1;
+          } else if (doc.bankedSpins > 0) {
+            doc.bankedSpins -= 1;
+          } else if (wantsPaid) {
+            charged = MINIGAME_PAID_SPIN_COINS;
+          } else {
+            return { refused: 'no-spins', state: minigameStatePayload(doc, now) };
+          }
+          const segment = weightedPick(MINIGAME_WHEEL);
+          doc.netCoins += segment.coins - charged;
+          if (segment.freeSpins) doc.bankedSpins += segment.freeSpins;
+          return {
+            segment: { id: segment.id, coins: segment.coins },
+            awardedCoins: segment.coins,
+            chargedCoins: charged,
+            state: minigameStatePayload(doc, now),
+          };
+        }).then((out) => {
+          if (out && out.refused) return reply(false, { error: out.refused, state: out.state });
+          return reply(true, out);
+        }).catch((e) => {
+          console.error('pool spin:', e && e.message ? e.message : e);
+          reply(false, { error: 'store-failed' });
+        });
+        return;
+      }
+      case 'scratch': {
+        if (isGuest(socket)) return reply(false, { error: 'login-required' });
+        withMinigameDoc(uid, async (doc, now) => {
+          if (doc.cardsUsed >= MINIGAME_FREE_CARDS_PER_DAY) {
+            return { refused: 'no-cards', state: minigameStatePayload(doc, now) };
+          }
+          doc.cardsUsed += 1;
+          const winner = weightedPick(MINIGAME_SCRATCH);
+          doc.netCoins += winner.coins || 0;
+          doc.netCash += winner.cash || 0;
+          if (winner.freeSpins) doc.bankedSpins += winner.freeSpins;
+          return {
+            tiles: buildScratchBoard(winner.id),
+            prize: {
+              id: winner.id,
+              coins: winner.coins || 0,
+              cash: winner.cash || 0,
+              freeSpins: winner.freeSpins || 0,
+            },
+            state: minigameStatePayload(doc, now),
+          };
+        }).then((out) => {
+          if (out && out.refused) return reply(false, { error: out.refused, state: out.state });
+          return reply(true, out);
+        }).catch((e) => {
+          console.error('pool scratch:', e && e.message ? e.message : e);
+          reply(false, { error: 'store-failed' });
+        });
+        return;
       }
       case 'venues':
         return reply(true, { venues: POOL_VENUES });
