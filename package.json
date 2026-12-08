@@ -4,7 +4,7 @@
   "description": "",
   "main": "server.js",
   "scripts": {
-    "test": "node uno.test.js && node ghamzaOnline.test.js && node test/pool_rules.test.js && node test/pool_club_members.test.js && node test/pool_minigames.test.js"
+    "test": "node uno.test.js && node ghamzaOnline.test.js && node test/pool_rules.test.js && node test/pool_club_members.test.js && node test/pool_minigames.test.js && node test/pool_venues.test.js"
   },
   "keywords": [],
   "author": "",
@@ -12,8 +12,11 @@
   "type": "commonjs",
   "dependencies": {
     "express": "^5.2.1",
+    "firebase-admin": "^12.7.0",
     "multer": "^2.4.0",
-    "socket.io": "^4.8.3",
-    "firebase-admin": "^12.7.0"
+    "socket.io": "^4.8.3"
+  },
+  "devDependencies": {
+    "socket.io-client": "^4.8.4"
   }
 }
