@@ -61,9 +61,9 @@ const POOL_VENUES = [
   { id: 'london', cityEn: 'London', cityAr: 'لندن', entryFee: 100, minTrophies: 0, prize: 'Winner takes 200 coins', allInPrize: 'All In: 500 coins pot' },
   { id: 'sydney', cityEn: 'Sydney', cityAr: 'سيدني', entryFee: 500, minTrophies: 0, prize: 'Winner takes 1,000 coins', allInPrize: 'All In: 2,500 coins pot' },
   { id: 'tokyo', cityEn: 'Tokyo', cityAr: 'طوكيو', entryFee: 1000, minTrophies: 200, prize: 'Winner takes 2,000 coins', allInPrize: 'All In: 5,000 coins pot' },
-  { id: 'cairo', cityEn: 'القاهرة', cityAr: 'القاهرة', entryFee: 2500, minTrophies: 500, prize: 'Winner takes 5,000 coins', allInPrize: 'All In: 12,500 coins pot' },
-  { id: 'dubai', cityEn: 'دبي', cityAr: 'دبي', entryFee: 10000, minTrophies: 1000, prize: 'Winner takes 20,000 coins', allInPrize: 'All In: 50,000 coins pot' },
-  { id: 'jakarta', cityEn: 'جاكرتا', cityAr: 'جاكرتا', entryFee: 50000, minTrophies: 2000, prize: 'Winner takes 100,000 coins', allInPrize: 'All In: 250,000 coins pot' },
+  { id: 'cairo', cityEn: 'Cairo', cityAr: 'القاهرة', entryFee: 2500, minTrophies: 500, prize: 'Winner takes 5,000 coins', allInPrize: 'All In: 12,500 coins pot' },
+  { id: 'dubai', cityEn: 'Dubai', cityAr: 'دبي', entryFee: 10000, minTrophies: 1000, prize: 'Winner takes 20,000 coins', allInPrize: 'All In: 50,000 coins pot' },
+  { id: 'jakarta', cityEn: 'Jakarta', cityAr: 'جاكرتا', entryFee: 50000, minTrophies: 2000, prize: 'Winner takes 100,000 coins', allInPrize: 'All In: 250,000 coins pot' },
 ];
 
 const POOL_EVENTS = [
